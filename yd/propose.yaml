@@ -86,7 +86,6 @@ glbda:
       name: gdp_filter_q8_value
       type: "sta i64"
       initial_value: 0
-  
 
 # ANCHOR - Task List (TLIST)
 
@@ -102,18 +101,14 @@ tlist:
                   HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
                   ITNLOG_TAG_TSK, "[USR] Session started.\n"
                 );
-          - actv: # NOTE - register GDA variables to GDP service
+          - actv: # NOTE - trigger timer with 10.4 +- 0.4s to ensure the system will stop after 10s of acquisition
               kind: c_stmt
               code: |
-                uedp_gdp_register("gdp_ring_head", (ui32*)&gdp_ring_head, sizeof(gdp_ring_head));
-                uedp_gdp_register("gdp_ring_tail", (ui32*)&gdp_ring_tail, sizeof(gdp_ring_tail));
-                uedp_gdp_register("gdp_ring_overflow", (ui8*)&gdp_ring_overflow, sizeof(gdp_ring_overflow));
-                uedp_gdp_register("gdp_sample_count", (ui32*)&gdp_sample_count, sizeof(gdp_sample_count));
-                uedp_gdp_register("gdp_warmup_left", (ui8*)&gdp_warmup_left, sizeof(gdp_warmup_left));
-                uedp_gdp_register("gdp_max_sample_value", (ui32*)&gdp_max_sample_value, sizeof(gdp_max_sample_value));
-                uedp_gdp_register("gdp_acq_error", (ui8*)&gdp_acq_error, sizeof(gdp_acq_error));
-                uedp_gdp_register("gdp_holdback_value", (i32*)&gdp_holdback_value, sizeof(gdp_holdback_value));
-                uedp_gdp_register("gdp_filter_q8_value", (i64*)&gdp_filter_q8_value, sizeof(gdp_filter_q8_value));
+                uedp_timer_set(TASK_NORM_ACQ, SIG_TIMER_TRIGGER, 10500, UEDP_TIMER_MODE_ONESHOT);      
+                // NOTE - send message to TASK_NORM_ACQ to start acquisition
+                uedp_msg_t* acq_msg = uedp_msg_alloc(TASK_NORM_ACQ, SIG_USR_START, 0u);
+                if (acq_msg)
+                  uedp_task_norm_post_msg(TASK_NORM_ACQ, acq_msg);   
       - on_sig: *sig2-ank # SIG_USR_STOP
         steps:
           - actv:
@@ -154,7 +149,7 @@ tlist:
               - actv:
                   kind: c_stmt
                   code: | # NOTE - due to API is non-blocking, we just check the return value is OK to ensure the DMA transfer is started successfully.
-                    if (HAL_I2S_Receive_DMA(&hi2s1, (ui16 *)i2s_rx_buffer, I2S_DMA_SAMPLES) != HAL_OK)
+                    if (HAL_I2S_Receive_DMA(&hi2s1, (ui16 *)i2s_buffer, I2S_DMA_SAMPLES) != HAL_OK)
                       Error_Handler();
       - id: fsm_acq_warmup # NOTE - 400ms warmup state
         on_recv:
@@ -184,7 +179,7 @@ tlist:
                       ITNLOG_TAG_FSM, "[ACQ] Warmup state exit.\n"
                     );
           - sig: *sig3-ank # SIG_DMA_CALL - remember to declare i2s_buffer with GLB_I2S_DMA_HALF_SAMPLE_LENGTH
-            goto: fsm_acq_warmup # NOTE - loop in warmup state until gdp_warmup_left == 0
+            goto: NULL
             steps:
               - actv: # NOTE - Warmup countdown and skip first 20 blocks (~80ms) to avoid INMP441 startup noise
                   kind: c_stmt
@@ -292,7 +287,7 @@ tlist:
                   code: |
                     uedp_msg_t* dsp_msg = uedp_msg_alloc(TASK_NORM_DSP, SIG_FRAME_READY, sizeof(ui16));
                     if (dsp_msg) {
-                      uedp_msg_set_data_ref(dsp_msg, dsp_frame); // ptype: REF (truyền địa chỉ dsp_frame toàn cục)
+                      uedp_msg_set_data_ref(dsp_msg, dsp_buffer); // ptype: REF (truyền địa chỉ dsp_buffer toàn cục)
                       uedp_task_norm_post_msg(TASK_NORM_DSP, dsp_msg);
                     }
               - actv: # NOTE - Check if the max sample value exceeds the threshold for anomaly detection
@@ -302,7 +297,7 @@ tlist:
                       gdp_max_sample_value = gdp_max_sample_value;
                       uedp_itnlog_log(
                         HAL_GetTick(), ITNLOG_LEVEL_WARN,
-                        ITNLOG_TAG_FSM, "[ACQ] Anomaly detected! Peak value: %d\n", GDA_CAPTURE_PEAK
+                        ITNLOG_TAG_FSM, "[ACQ] Anomaly detected!"
                       );
 
                       // NOTE - Send anomaly detected signal to TASK_NORM_SPV for further action
@@ -314,6 +309,29 @@ tlist:
 
                       gdp_max_sample_value = 0; // Reset max sample value after sending the signal
                     }
+          - sig: *sig4-ank # SIG_TIMER_TRIGGER - when receive, stop the acquisition and go to idle state
+            goto: fsm_acq_state_idle
+            steps:
+              - actv:
+                  kind: c_stmt
+                  code: |
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
+                      ITNLOG_TAG_FSM, "[ACQ] Acquisition time limit reached. Stopping acquisition.\n"
+                    );
+                    HAL_I2S_DMAStop(&hi2s1);
+      - id: fsm_acq_state_idle
+        on_recv:
+          - sig: UEDP_FSM_SIG_ENTRY
+            goto: NULL
+            steps:
+              - actv:
+                  kind: c_stmt
+                  code: |
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
+                      ITNLOG_TAG_FSM, "[ACQ] Idle state entry. Acquisition stopped.\n"
+                    );
     <<: *tnorm2-ank
   - tnorm: TASK_NORM_DSP
     exec:
@@ -332,45 +350,49 @@ tlist:
                   cfg = kiss_fftr_alloc(1024, 0, fft_work_mem, &mem_len);
                   if (cfg == NULL) Error_Handler(); // FIXME - RAISE FCR
                 }
+                memset(gda_avg_mag, 0, sizeof(float) * 513);
+                # CRITICAL - move into global scope extern float gda_avg_mag[513];, extern uint32_t gda_fft_frame_count;, gda_fft_frame_count = 0;, extern float gda_mfcc_out[13];
           - actv: # NOTE - Apply Hann window to the dsp_buffer before FFT
               kind: c_stmt
-              code: |
-                static float hann_win[1024];
-                const float two_pi = 6.28318530718f;
+              code: | # CRITICAL - move into global scope static float hann_win[1024];, const float two_pi = 6.28318530718f;
                 for (uint32_t i = 0; i < 1024; ++i)
                   hann_win[i] = 0.5f * (1.0f - cosf(two_pi * (float)i / 1023.0f));
-          - actv: # NOTE - Reset accumlator for FFT input and apply Hann window to the dsp_buffer
+          - actv: # NOTE - MFCC allocation
               kind: c_stmt
-              code: | # CRITICAL - move into global scope extern float gda_avg_mag[513];, extern float gda_loudest_mag[513];, extern uint32_t gda_fft_frame_count;, gda_fft_frame_count = 0;
-                memset(gda_avg_mag, 0, sizeof(float) * 513);
-                memset(gda_loudest_mag, 0, sizeof(float) * 513);
-      - on_sig: *sig4-ank # SIG_FRAME_READY
+              code: | # CRITICAL - move into global scope __attribute__((aligned(4))) static uint8_t mfcc_ws[104 * 1024];, static mfcc_context_t mfcc_ctx;, static mfcc_config_t  mfcc_cfg;
+                mfcc_default_config(&mfcc_cfg);
+                mfcc_cfg.fs_hz       = 32000U;
+                mfcc_cfg.n_fft       = 1024U;
+                mfcc_cfg.hop         = 512U;   // 50% Overlap
+                mfcc_cfg.n_mels      = 40U;
+                mfcc_cfg.n_mfcc      = 13U;
+                mfcc_cfg.fmin_hz     = 100.0f;
+                mfcc_cfg.fmax_hz     = 7000.0f;
+                mfcc_cfg.input_scale = 1.0f / 32768.0f; // Chuẩn hóa về [-1.0, 1.0]
+                mfcc_cfg.dc_removal  = 1U;
+
+                size_t needed_ws = mfcc_workspace_size(&mfcc_cfg);
+                if ((needed_ws == 0) || (needed_ws > sizeof(mfcc_ws))) 
+                  Error_Handler();
+                if (mfcc_init(&mfcc_ctx, &mfcc_cfg, mfcc_ws, sizeof(mfcc_ws)) != MFCC_OK)
+                  Error_Handler();
+      - on_sig: *sig5-ank # SIG_FRAME_READY
         steps:
-          - actv: # NOTE - Copy data from message dsp_frame
+          - actv: # NOTE - Copy data from message dsp_buffer
               kind: c_stmt
-              code: | # CRITICAL - Move các declaration vào global scope static float fft_in[1024];, static kiss_fft_cpx fft_out[513];, static float max_frame_rms = -1.0f;
+              code: | # CRITICAL - Move các declaration vào global scope static float frame_f32[1024];, static float fft_in[1024];, static kiss_fft_cpx fft_out[513];, extern uint32_t gda_frame_idx;
                 int16_t* frame_data = (int16_t*)msg->data;
-                memcpy(dsp_buffer, frame_data, sizeof(int16_t) * 1024);
           - actv: # NOTE - Apply Hann window to the dsp_buffer and prepare for FFT
               kind: c_stmt
               code: |
-                float sum_sq = 0.0f;
                 for (uint32_t i = 0; i < 1024; ++i) {
-                  float x = (float)pcm_frame[i];
-                  sum_sq += x * x;
-                  fft_in[i] = x * hann_win[i];
+                  frame_f32[i] = (float)frame_data[i] * hann_win[i];
+                  fft_in[i] = frame_f32[i];
                 }
-          - actv: # NOTE - Perform FFT on the windowed data
+          - actv: # NOTE - Perform FFT on the windowed data with Magnitude standardization (Coherent Gain = 0.5 -> Scale AC = 4/N, DC = 2/N)
               kind: c_stmt
               code: |
                 kiss_fftr(cfg, fft_in, fft_out);
-                float frame_rms = sqrtf(sum_sq / 1024.0f);
-                ui8 is_loudest = (frame_rms > max_frame_rms) ? 1U : 0U;
-                if (is_loudest)
-                  max_frame_rms = frame_rms;
-          - actv: # NOTE - Magnitude standardization (Coherent Gain = 0.5 -> Scale AC = 4/N, DC = 2/N)
-              kind: c_stmt
-              code: |
                 const float scale_ac = 4.0f / 1024.0f;
                 const float scale_dc = 2.0f / 1024.0f;
                 float high_band_energy = 0.0f;
@@ -382,15 +404,12 @@ tlist:
                   float amp = mag * ((k == 0 || k == 512) ? scale_dc : scale_ac);
 
                   gda_avg_mag[k] += amp;
-                  if (is_loudest) 
-                    gda_loudest_mag[k] = amp;
 
                   // Tích lũy năng lượng dải tần số cao (2kHz - 8kHz) để bắt lỗi ổ bi
                   // Bin k tương ứng với: freq = k * 32000 / 1024 = k * 31.25 Hz
                   if (k >= 64 && k <= 256)
                     high_band_energy += amp;
                 }
-                gda_fft_frame_count++;
           - actv: # NOTE - Anomaly detection on frequency band for SPV
               kind: c_stmt
               code: |
@@ -401,14 +420,22 @@ tlist:
                     uedp_task_norm_post_msg(TASK_NORM_SPV, abn_msg);
                   }
                 }
-    <<: *tnorm3-ank
+          - actv: # NOTE - MFCC calculation and send to TASK_NORM_AI2 for anomaly score inference
+              kind: c_stmt
+              code: |
+                if (mfcc_compute_frame(&mfcc_ctx, frame_f32, gda_mfcc_out) != MFCC_OK)
+                  Error_Handler(); // CRITICAL - raise FCR, SPV only take into account the anomaly score, not the internal and PAL error
+                gda_fft_frame_count++;
 
-  
-  # 4. TASK_NORM_AI2: Suy luận TFLite Anomaly Score (Exec)
-  
+                uedp_msg_t* mfcc_msg = uedp_msg_alloc(TASK_NORM_AI2, SIG_FEATURES_READY, sizeof(ui8));
+                if (mfcc_msg) {
+                  uedp_msg_set_data_ref(mfcc_msg, gda_mfcc_out); // ptype: REF (truyền địa chỉ gda_mfcc_out toàn cục)
+                  uedp_task_norm_post_msg(TASK_NORM_AI2, mfcc_msg);
+                }
+    <<: *tnorm3-ank
   - tnorm: TASK_NORM_AI2
     exec:
-      - on_sig: *sig5-ank        # SIG_FEATURES_READY
+      - on_sig: *sig6-ank        # SIG_FEATURES_READY
         steps:
           - actv:
               kind: c_stmt
@@ -424,42 +451,37 @@ tlist:
                   uedp_task_norm_post_msg(TASK_NORM_SPV, m);
                 }
     <<: *tnorm4-ank
-
-  
-  # 5. TASK_NORM_SPV: Giám sát tình trạng ổ bi & Kích hoạt khẩn cấp (TSM + APE)
-  
   - tnorm: TASK_NORM_SPV
     tsm:
       - id: tsm_spv_state_healthy
         trans:
-          - sig: *sig6-ank       # SIG_DIAG_RESULT
-            goto: tsm_spv_state_warning
+          - sig: *-ank       # SIG_DIAG_RESULT
+            goto: tsm_spv_state_alarm
         on_ntry:
           steps:
             - actv:
                 kind: c_stmt
                 code: |
-                  SYSTEM_STATUS = "STATUS: BEARING_HEALTHY";
-                  printf("[SPV][HEALTHY] Vibration levels normal.\n");
+                  uedp_itnlog_log(
+                    HAL_GetTick(), ITNLOG_LEVEL_INFO,
+                    ITNLOG_TAG_FSM, "[SPV] Healthy state entered.\n"
+                  );
         on_actv:
           steps:
             - actv:
                 kind: c_stmt
                 code: |
-                  int score = *(int*)(msg->data);
-                  if (score > 80) {
-                    printf("[SPV][HEALTHY] Anomaly Detected (%d%%)! Escalating to WARNING.\n", score);
-                  }
+                  // FIXME - current output from AI2 is unknown due to not implemented yet, so we just place a commnet here
         on_exit:
           actv:
-            kind: c_call
-            function: printf
-            args: ['"[SPV][HEALTHY][EXIT] Leaving Healthy state.\n"']
-
-      - id: tsm_spv_state_warning
+            kind: c_stmt
+            code: |
+              uedp_itnlog_log(
+                HAL_GetTick(), ITNLOG_LEVEL_INFO,
+                ITNLOG_TAG_FSM, "[SPV] Healthy state exited.\n"
+              );
+      - id: tsm_spv_state_alarm
         trans:
-          - sig: *sig6-ank       # Đánh giá tiếp tục
-            goto: tsm_spv_state_alarm
           - sig: *sig2-ank       # Reset khi hết phiên
             goto: tsm_spv_state_healthy
         on_ntry:
@@ -467,65 +489,31 @@ tlist:
             - actv:
                 kind: c_stmt
                 code: |
-                  SYSTEM_STATUS = "STATUS: BEARING_DEGRADED";
-                  printf("[SPV][WARNING] Debouncing Bearing Flaw... Continuous monitoring.\n");
+                  // FIXME - current output from AI2 is unknown due to not implemented yet, so we just place a commnet here
         on_actv:
           steps:
             - actv:
                 kind: c_stmt
                 code: |
-                  // Nếu lỗi lặp lại -> Chuyển sang ALARM
+                  uedp_itnlog_log(
+                    HAL_GetTick(), ITNLOG_LEVEL_WARN,
+                    ITNLOG_TAG_FSM, "[SPV] Alarm state entered. Anomaly detected!\n"
+                  );
         on_exit:
           actv:
-            kind: c_call
-            function: printf
-            args: ['"[SPV][WARNING][EXIT] State shift.\n"']
-
-      - id: tsm_spv_state_alarm
-        trans:
-          - sig: *sig2-ank       # Reset khi dừng hệ thống
-            goto: tsm_spv_state_healthy
-        on_ntry:
-          steps:
-            - actv:
-                kind: c_stmt
-                code: |
-                  SYSTEM_STATUS = "STATUS: CRITICAL_DEFECT_ALARM";
-                  GDA_EMERGENCY_TRIP = true;
-                  printf("\r\n[SPV][ALARM][NTRY] >>> DANGER! CRITICAL BEARING DEFECT CONFIRMED! <<<\n");
-
-                  // 1. KÍCH HOẠT APE: Tự tăng mức ưu tiên để ngắt máy khẩn cấp ngay lập tức!
-                  uedp_task_norm_post_urgent(TASK_NORM_SPV, SIG_EMERGENCY_HALT);
-
-                  // 2. KÍCH HOẠT OCE: Đăng ký dịch vụ ghi âm thanh sự cố xuống thẻ SD khi CPU rảnh rỗi
-                  extern ocesvc_t svc_sd_incident_dump;
-                  uedp_ocesvc_register(&svc_sd_incident_dump);
-        on_actv:
-          steps:
-            - actv:
-                kind: c_stmt
-                code: |
-                  if (msg->sig == SIG_EMERGENCY_HALT) {
-                    printf("[SPV][ALARM][ACTV] >>> [APE] EMERGENCY RELAY TRIPPED! MOTOR SHUTDOWN. <<<\n");
-                  }
-        on_exit:
-          actv:
-            kind: c_call
-            function: printf
-            args: ['"[SPV][ALARM][EXIT] Alarm cleared.\n"']
-    escal:
-      # Cấu hình APE cho Task Supervisor
-      mode: slnf
-      trigger:
-        - on_sig: *sig7-ank      # SIG_EMERGENCY_HALT
-          post_urgent: NULL
+            kind: c_stmt
+            code: |
+              uedp_itnlog_log(
+                HAL_GetTick(), ITNLOG_LEVEL_WARN,
+                ITNLOG_TAG_FSM, "[SPV] Alarm state exited.\n"
+              );
     <<: *tnorm5-ank
-
-  
-  # POLLING TASKS: Đèn LED chỉ thị nhịp tim
-  
   - tpoll: TASK_POLL_BLINK
-    exec: NULL
+    exec:
+      - actv:
+          kind: c_stmt
+          code: |
+            // NOTE - turn on the LED to indicate the system is running
     <<: *tpoll1-ank
 
 
