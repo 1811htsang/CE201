@@ -27,6 +27,12 @@
   #define ui8 uint8_t
   #define ui16 uint16_t
   #define ui32 uint32_t
+  #define ui64 uint64_t
+  #define i int
+  #define i8 int8_t
+  #define i16 int16_t
+  #define i32 int32_t
+  #define i64 int64_t
 
   /** 
    * ANCHOR - Khai báo các từ khóa viết tắt cho các phạm vi truy cập va loại liên kết của biến và hàm trong hệ thống UEDP
