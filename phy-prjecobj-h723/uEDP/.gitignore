@@ -1,0 +1,98 @@
+# Prerequisites
+*.d
+
+# Object files
+*.o
+*.ko
+*.obj
+*.elf
+
+# Linker output
+*.ilk
+*.map
+*.exp
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Libraries
+*.lib
+*.a
+*.la
+*.lo
+
+# Shared objects (inc. Windows DLLs)
+*.dll
+*.so
+*.so.*
+*.dylib
+
+# Executables
+*.exe
+*.out
+*.app
+*.i*86
+*.x86_64
+*.hex
+
+# Debug files
+*.dSYM/
+*.su
+*.idb
+*.pdb
+
+# Kernel Module Compile Results
+*.mod*
+*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Mkfile.old
+dkms.conf
+
+# debug information files
+*.dwo
+
+# Obsidian vault
+sketch/.obsidian
+
+# Test build output
+sources/test/*/build/
+
+# Test build folder
+# CRITICAL - Test Folder -> Allow test folder to be saved to version control due to new policy on testobj.
+
+# Python cache
+sources/common/kconfiglib/__pycache__/*
+pltf/kconfigspec/__pycache__/*
+pltf/pycdscriptor/attribarse/__pycache__/*
+pltf/pycdscriptor/jnerator/__pycache__/*
+pltf/pycdscriptor/__pycache__/*
+pltf/__pycache__/*
+pltf/pycdscriptor/ustab/__pycache__/*
+pltf/pycdscriptor/lstaxer/__pycache__/*
+pltf/pycdscriptor/lstaxer/pydantic_model/__pycache__/*
+pltf/pycdscriptor/jnerator/pregen/__pycache__/*
+pltf/pycdscriptor/jnerator/postgen/__pycache__/*
+pltf/pycdscriptor/tests/*
+
+# ESP-IDF
+eim_config.toml
+
+# Sample config/env file
+# CRITICAL - .config -> Allow config save to version control due to work-everywhere policy
+.env
+.vscode/c_cpp_properties.json
+.vscode/settings.json
+
+# Nogic extension database
+.nogic/*
+
+# Build output
+build/*
+!build/README.md
+
+# Python cache
+__pycache__/*
+sources/test/__pycache__/*
