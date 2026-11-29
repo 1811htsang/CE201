@@ -121,7 +121,7 @@ tlist:
     <<: *tnorm1-ank
   - tnorm: TASK_NORM_ACQ # NOTE - ACQ will not used UEDP_FSM_SIG_ENTRY
     fsm:
-      - id: fsm_acq_trigger # NOTE - trigger state
+      - id: fsm_tnorm_acq_state_trigger # NOTE - trigger state
         on_recv:
           - sig: UEDP_FSM_SIG_INIT
             goto: NULL
@@ -144,14 +144,14 @@ tlist:
                       ITNLOG_TAG_FSM, "[ACQ] Exit state trigger.\n"
                     );
           - sig: *sig1-ank # SIG_USR_START
-            goto: fsm_acq_state_warmup
+            goto: fsm_tnorm_acq_state_warmup
             steps:
               - actv:
                   kind: c_stmt
                   code: | # NOTE - due to API is non-blocking, we just check the return value is OK to ensure the DMA transfer is started successfully.
                     if (HAL_I2S_Receive_DMA(&hi2s1, (ui16 *)i2s_buffer, I2S_DMA_SAMPLES) != HAL_OK)
                       Error_Handler();
-      - id: fsm_acq_warmup # NOTE - 400ms warmup state
+      - id: fsm_tnorm_acq_state_warmup # NOTE - 400ms warmup state
         on_recv:
           - sig: UEDP_FSM_SIG_ENTRY
             goto: NULL
@@ -216,9 +216,9 @@ tlist:
                         HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
                         ITNLOG_TAG_FSM, "[ACQ] Warmup completed.\n"
                       );
-                      uedp_fsm_go_next(&fsm_acq, fsm_acq_state_streaming);
+                      uedp_fsm_go_next(&fsm_acq, fsm_tnorm_acq_state_streaming);
                     }
-      - id: fsm_acq_state_streaming
+      - id: fsm_tnorm_acq_state_streaming
         on_recv:
           - sig: UEDP_FSM_SIG_ENTRY
             goto: NULL
@@ -310,7 +310,7 @@ tlist:
                       gdp_max_sample_value = 0; // Reset max sample value after sending the signal
                     }
           - sig: *sig4-ank # SIG_TIMER_TRIGGER - when receive, stop the acquisition and go to idle state
-            goto: fsm_acq_state_idle
+            goto: fsm_tnorm_acq_state_idle
             steps:
               - actv:
                   kind: c_stmt
@@ -320,7 +320,7 @@ tlist:
                       ITNLOG_TAG_FSM, "[ACQ] Acquisition time limit reached. Stopping acquisition.\n"
                     );
                     HAL_I2S_DMAStop(&hi2s1);
-      - id: fsm_acq_state_idle
+      - id: fsm_tnorm_acq_state_idle
         on_recv:
           - sig: UEDP_FSM_SIG_ENTRY
             goto: NULL
@@ -455,8 +455,12 @@ tlist:
     tsm:
       - id: tsm_spv_state_healthy
         trans:
-          - sig: *-ank       # SIG_DIAG_RESULT
+          - sig: *sig7-ank       # SIG_DIAG_RESULT
             goto: tsm_spv_state_alarm
+          - sig: *sig8-ank       # SIG_THRESHHOLD_TRIGGER
+            goto: tsm_spv_state_alarm
+          - sig: *sig9-ank       # SIG_DATA_ABNOMALLY
+            goto: tsm_spv_state_healthy
         on_ntry:
           steps:
             - actv:
@@ -471,7 +475,25 @@ tlist:
             - actv:
                 kind: c_stmt
                 code: |
-                  // FIXME - current output from AI2 is unknown due to not implemented yet, so we just place a commnet here
+                  if (msg->sig == SIG_DIAG_RESULT) {
+                    int anomaly_score = *(int*)msg->data;
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_INFO,
+                      ITNLOG_TAG_FSM, "[SPV] Anomaly score received: %d\n", anomaly_score
+                    );
+                  } else if (msg->sig == SIG_THRESHHOLD_TRIGGER) {
+                    uint32_t peak_value = *(uint32_t*)msg->data;
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_WARN,
+                      ITNLOG_TAG_FSM, "[SPV] Threshold trigger received: %u\n", peak_value
+                    );
+                  } else if (msg->sig == SIG_DATA_ABNOMALLY) {
+                    float high_band_energy = *(float*)msg->data;
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_WARN,
+                      ITNLOG_TAG_FSM, "[SPV] High band energy anomaly detected: %.2f\n", high_band_energy
+                    );
+                  }
         on_exit:
           actv:
             kind: c_stmt
@@ -508,7 +530,7 @@ tlist:
                 ITNLOG_TAG_FSM, "[SPV] Alarm state exited.\n"
               );
     <<: *tnorm5-ank
-  - tpoll: TASK_POLL_BLINK
+  - tpoll: TASK_POLL_LED
     exec:
       - actv:
           kind: c_stmt
@@ -523,5 +545,5 @@ outexec:
   # Dịch vụ ghi nhị phân file SD (f_write) và in log UART khi CPU rảnh rỗi
   - name: OCE_SD_INCIDENT_DUMP
     handler: oce_sd_incident_dump_handler
-    context: "&GDA_CAPTURE_PEAK"
+    context: NULL
     state: READY
