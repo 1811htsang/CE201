@@ -126,7 +126,7 @@ tlist:
     <<: *tnorm1-ank
   - tnorm: TASK_NORM_ACQ # NOTE - ACQ will not used UEDP_FSM_SIG_ENTRY
     fsm:
-      - id: fsm_acq_trigger
+      - id: fsm_acq_trigger # NOTE - trigger state
         on_recv:
           - sig: UEDP_FSM_SIG_INIT
             goto: NULL
@@ -154,13 +154,9 @@ tlist:
               - actv:
                   kind: c_stmt
                   code: | # NOTE - due to API is non-blocking, we just check the return value is OK to ensure the DMA transfer is started successfully.
-                    if (HAL_I2S_Receive_DMA(&hi2s1, (ui16 *)i2s_rx_buffer, I2S_DMA_SAMPLES) != HAL_OK) {
+                    if (HAL_I2S_Receive_DMA(&hi2s1, (ui16 *)i2s_rx_buffer, I2S_DMA_SAMPLES) != HAL_OK)
                       Error_Handler();
-                    }
-                    // NOTE - Can bo sung callback cho half va complete transfer de gui sig3-ank cho fsm_acq_warmup va fsm_acq_state_streaming
-
-                    // REVIEW - Suspicious for add singal at between "after I2S call" and "before warmup state entry"
-      - id: fsm_acq_warmup
+      - id: fsm_acq_warmup # NOTE - 400ms warmup state
         on_recv:
           - sig: UEDP_FSM_SIG_ENTRY
             goto: NULL
@@ -187,101 +183,223 @@ tlist:
                       HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
                       ITNLOG_TAG_FSM, "[ACQ] Warmup state exit.\n"
                     );
-          - sig: *sig3-ank # SIG_DMA_CALL
-            goto: NULL # NOTE - as half-callback and complete-callback is triggered every 16ms with arr[1024] array sample, the transfer state must be manual called in the end of state
+          - sig: *sig3-ank # SIG_DMA_CALL - remember to declare i2s_buffer with GLB_I2S_DMA_HALF_SAMPLE_LENGTH
+            goto: fsm_acq_warmup # NOTE - loop in warmup state until gdp_warmup_left == 0
             steps:
-              - actv:
+              - actv: # NOTE - Warmup countdown and skip first 20 blocks (~80ms) to avoid INMP441 startup noise
                   kind: c_stmt
                   code: |
-                    ui8 warmup_block_remain = 0;
-
-                    // NOTE - internal FCR so no need to check
-                    uedp_gdp_get_val("gdp_warmup_left", &warmup_block_remain, sizeof(gdp_warmup_left);
-                    
-                    if (warmup_block_remain > 20U) {
-                      warmup_left--;
+                    if (gdp_warmup_left > 20U) {
+                      gdp_warmup_left--;
                       return; // Bo qua ~80ms dau luc INMP441 moi thuc day
                     }
               - actv: # NOTE - Channel singulation with DC filter
                   kind: c_stmt
                   code: |
-                    for (uint32_t i = 0U; i < I2S_DMA_HALF_SAMPLES; i += 2U) {
-                      int32_t sL = DecodeI2S24(half_samples[i]) >> 8;
-                      int32_t sR = DecodeI2S24(half_samples[i + 1U]) >> 8;
+                    for (ui32 i = 0u; i < GLB_I2S_DMA_HALF_SAMPLE_LENGTH; i += 2u) {
+                      int32_t sL = DecodeI2S24(i2s_buffer[i]) >> 8;
+                      int32_t sR = DecodeI2S24(i2s_buffer[i + 1u]) >> 8;
 
                       // NOTE - Gop 2 kenh va xoa gai 1-mau khi L/R chuyen trang thai
                       int32_t raw16;
                       if ((sL == 0) && (sR == 0))
-                        raw16 = prev_raw16;
+                        raw16 = gdp_holdback_value;
                       else {
                         raw16 = (sL != 0) ? sL : sR;
-                        prev_raw16 = raw16;
+                        gdp_holdback_value = raw16;
                       }
 
                       // NOTE - Loc khu DC Offset online (~10Hz HPF)
-                      dc_est_q8 += (((int64_t)raw16 << 8) - dc_est_q8) >> 9;
-                      int32_t clean16 = raw16 - (int32_t)(dc_est_q8 >> 8);
-                      if (clean16 > 32767)  clean16 = 32767;
-                      if (clean16 < -32768) clean16 = -32768;
-
-                      // NOTE - Trong 20 block warmup cuoi (~320ms): chi nuoi bo loc DC cho on dinh, KHONG ghi vao ring buffer
-                      if (warmup_left > 0U)
-                        continue;
-
-                      if (samples_captured >= RECORDING_SAMPLES)
-                        break;
-
-                      uint32_t next_head = (ring_head + 1U) & (RING_BUF_SAMPLES - 1U);
-                      if (next_head == ring_tail) {
-                        ring_overflow = 1U;
-                        break;
-                      }
-
-                      ring_buf[ring_head] = (int16_t)clean16;
-                      int32_t mag = (clean16 < 0) ? -clean16 : clean16;
-                      if (mag > capture_peak)
-                        capture_peak = mag;
-                      __DMB();
-                      ring_head = next_head;
-                      samples_captured++;
+                      gdp_filter_q8_value += (((int64_t)raw16 << 8) - gdp_filter_q8_value) >> 9;
+                    }
+              - actv: # NOTE - Warmup countdown and transition to streaming state
+                  kind: c_stmt
+                  code: |
+                    gdp_warmup_left--;
+                    if (gdp_warmup_left == 0u) {
+                      uedp_itnlog_log(
+                        HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
+                        ITNLOG_TAG_FSM, "[ACQ] Warmup completed.\n"
+                      );
+                      uedp_fsm_go_next(&fsm_acq, fsm_acq_state_streaming);
                     }
       - id: fsm_acq_state_streaming
         on_recv:
-          - sig: *sig3-ank       # Nhận block dữ liệu DMA liên tục
-            goto: fsm_dlv_state_streaming
+          - sig: UEDP_FSM_SIG_ENTRY
+            goto: NULL
             steps:
               - actv:
                   kind: c_stmt
                   code: |
-                    // 1. Giải mã I2S 24-bit -> 16-bit Mono & Lọc DC (~10Hz HPF) theo đúng code gốc
-                    // 2. Cập nhật đỉnh biên độ (GDA_CAPTURE_PEAK)
-                    GDA_FRAME_COUNTER++;
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
+                      ITNLOG_TAG_FSM, "[ACQ] Streaming state entry.\n"
+                    );
+          - sig: UEDP_FSM_SIG_EXIT
+            goto: NULL
+            steps:
+              - actv:
+                  kind: c_stmt
+                  code: |
+                    uedp_itnlog_log(
+                      HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
+                      ITNLOG_TAG_FSM, "[ACQ] Streaming state exit.\n"
+                    );
+          - sig: *sig3-ank # SIG_DMA_CALL - after transition, half-callback and complete-callback still be triggered every 16ms with arr[1024] array sample
+            goto: NULL
+            steps:
+              - actv: # NOTE - Prepare DSP buffer for FFT processing, move previous half buffer to the first half of dsp_buffer, then fill the second half with new samples from i2s_buffer
+                  kind: c_stmt
+                  code: | # CRITICAL - sta i16 dsp_buffer[1024]; must be declared in the global scope to avoid stack overflow, and it will be used for FFT processing in TASK_NORM_DSP.
+                    // NOTE - Move previous half buffer to the first half of dsp_buffer, then fill the second half with new samples from i2s_buffer
+                    memmove(&dsp_buffer[0], &dsp_buffer[512], 512 * sizeof(int16_t));
 
-                    // 3. Cứ đủ 1024 mẫu (50% overlap / 512 hop) -> gửi tín hiệu sang Task DSP
-                    uedp_msg_t* m = uedp_msg_alloc(TASK_NORM_DSP, SIG_FRAME_READY, sizeof(void*));
-                    if (m) {
-                      uedp_task_norm_post_msg(TASK_NORM_DSP, m);
+                    ui32 out_index = 512;
+              - actv: # NOTE - Channel singulation with DC filter and store into dsp_buffer
+                  kind: c_stmt
+                  code: |
+                    for (ui32 i = 0u; i < GLB_I2S_DMA_HALF_SAMPLE_LENGTH; i += 2u) {
+                      int32_t sL = DecodeI2S24(i2s_buffer[i]) >> 8;
+                      int32_t sR = DecodeI2S24(i2s_buffer[i + 1U]) >> 8;
+
+                      // NOTE - Gop 2 kenh va xoa gai 1-mau khi L/R chuyen trang thai
+                      int32_t raw16;
+                      if ((sL == 0) && (sR == 0))
+                        raw16 = gdp_holdback_value;
+                      else {
+                        raw16 = (sL != 0) ? sL : sR;
+                        gdp_holdback_value = raw16;
+                      }
+
+                      // NOTE - Loc khu DC Offset online (~10Hz HPF)
+                      gdp_filter_q8_value += (((int64_t)raw16 << 8) - gdp_filter_q8_value) >> 9;
+                      int32_t clean16 = raw16 - (int32_t)(gdp_filter_q8_value >> 8);
+
+                      // NOTE - Clamp the clean16 value to fit into int16_t range
+                      if (clean16 > 32767)  clean16 = 32767;
+                      if (clean16 < -32768) clean16 = -32768;
+
+                      // NOTE - Store the clean16 value into dsp_buffer
+                      dsp_buffer[out_index++] = (int16_t)clean16;
+
+                      // NOTE - max peak detection
+                      i32 mag = (clean16 < 0) ? -clean16 : clean16;
+                      if (mag > gdp_max_sample_value)
+                        gdp_max_sample_value = mag;
+                    }
+              - actv: # NOTE - Move data into TASK_NORM_DSP for FFT processing and feature extraction
+                  kind: c_stmt
+                  code: |
+                    uedp_msg_t* dsp_msg = uedp_msg_alloc(TASK_NORM_DSP, SIG_FRAME_READY, sizeof(ui16));
+                    if (dsp_msg) {
+                      uedp_msg_set_data_ref(dsp_msg, dsp_frame); // ptype: REF (truyền địa chỉ dsp_frame toàn cục)
+                      uedp_task_norm_post_msg(TASK_NORM_DSP, dsp_msg);
+                    }
+              - actv: # NOTE - Check if the max sample value exceeds the threshold for anomaly detection
+                  kind: c_stmt
+                  code: |
+                    if (gdp_max_sample_value > 28000) { // NOTE - Threshold for anomaly detection
+                      gdp_max_sample_value = gdp_max_sample_value;
+                      uedp_itnlog_log(
+                        HAL_GetTick(), ITNLOG_LEVEL_WARN,
+                        ITNLOG_TAG_FSM, "[ACQ] Anomaly detected! Peak value: %d\n", GDA_CAPTURE_PEAK
+                      );
+
+                      // NOTE - Send anomaly detected signal to TASK_NORM_SPV for further action
+                      uedp_msg_t* spv_msg = uedp_msg_alloc(TASK_NORM_SPV, SIG_THRESHHOLD_TRIGGER, sizeof(ui32));
+                      if (spv_msg) {
+                        uedp_msg_set_data_val(spv_msg, &gdp_max_sample_value, sizeof(ui32));
+                        uedp_task_norm_post_msg(TASK_NORM_SPV, spv_msg);
+                      }
+
+                      gdp_max_sample_value = 0; // Reset max sample value after sending the signal
                     }
     <<: *tnorm2-ank
-
-  
-  # 3. TASK_NORM_DSP: Thực thi KissFFT (1024) & MFCC (13 hệ số) trực tiếp trên RAM (Exec)
-  
   - tnorm: TASK_NORM_DSP
     exec:
-      - on_sig: *sig4-ank        # SIG_FRAME_READY
+      - on_sig: *sig1-ank # SIG_USR_START
         steps:
-          - actv:
+          - actv: # NOTE - Prepare FFT configuration and work memory for processing the dsp_buffer
+              kind: c_stmt
+              code: | # // CRITICAL - move into global scope __attribute__((aligned(8))) static uint8_t fft_work_mem[16384];, static size_t mem_len = sizeof(fft_work_mem);, static kiss_fftr_cfg cfg = NULL;
+                uedp_itnlog_log(
+                  HAL_GetTick(), ITNLOG_LEVEL_DEBUG,
+                  ITNLOG_TAG_TSK, "[DSP] Frame ready for FFT processing.\n"
+                );
+
+                // NOTE - memory alignment with static allocation for FFT processing
+                if (cfg == NULL) {
+                  cfg = kiss_fftr_alloc(1024, 0, fft_work_mem, &mem_len);
+                  if (cfg == NULL) Error_Handler(); // FIXME - RAISE FCR
+                }
+          - actv: # NOTE - Apply Hann window to the dsp_buffer before FFT
               kind: c_stmt
               code: |
-                // 1. Áp dụng Hann Window & tính KissFFTR 1024 điểm
-                // 2. Chuyển đổi qua Mel-scale Filterbank (40 dải) & DCT -> 13 hệ số MFCC
-                // (Thực thi hoàn toàn trên RAM D1/AXI, mất ~3ms, không chạm thẻ SD)
+                static float hann_win[1024];
+                const float two_pi = 6.28318530718f;
+                for (uint32_t i = 0; i < 1024; ++i)
+                  hann_win[i] = 0.5f * (1.0f - cosf(two_pi * (float)i / 1023.0f));
+          - actv: # NOTE - Reset accumlator for FFT input and apply Hann window to the dsp_buffer
+              kind: c_stmt
+              code: | # CRITICAL - move into global scope extern float gda_avg_mag[513];, extern float gda_loudest_mag[513];, extern uint32_t gda_fft_frame_count;, gda_fft_frame_count = 0;
+                memset(gda_avg_mag, 0, sizeof(float) * 513);
+                memset(gda_loudest_mag, 0, sizeof(float) * 513);
+      - on_sig: *sig4-ank # SIG_FRAME_READY
+        steps:
+          - actv: # NOTE - Copy data from message dsp_frame
+              kind: c_stmt
+              code: | # CRITICAL - Move các declaration vào global scope static float fft_in[1024];, static kiss_fft_cpx fft_out[513];, static float max_frame_rms = -1.0f;
+                int16_t* frame_data = (int16_t*)msg->data;
+                memcpy(dsp_buffer, frame_data, sizeof(int16_t) * 1024);
+          - actv: # NOTE - Apply Hann window to the dsp_buffer and prepare for FFT
+              kind: c_stmt
+              code: |
+                float sum_sq = 0.0f;
+                for (uint32_t i = 0; i < 1024; ++i) {
+                  float x = (float)pcm_frame[i];
+                  sum_sq += x * x;
+                  fft_in[i] = x * hann_win[i];
+                }
+          - actv: # NOTE - Perform FFT on the windowed data
+              kind: c_stmt
+              code: |
+                kiss_fftr(cfg, fft_in, fft_out);
+                float frame_rms = sqrtf(sum_sq / 1024.0f);
+                ui8 is_loudest = (frame_rms > max_frame_rms) ? 1U : 0U;
+                if (is_loudest)
+                  max_frame_rms = frame_rms;
+          - actv: # NOTE - Magnitude standardization (Coherent Gain = 0.5 -> Scale AC = 4/N, DC = 2/N)
+              kind: c_stmt
+              code: |
+                const float scale_ac = 4.0f / 1024.0f;
+                const float scale_dc = 2.0f / 1024.0f;
+                float high_band_energy = 0.0f;
 
-                // 3. Gửi thông báo hoàn tất trích xuất đặc trưng sang Task AI2
-                uedp_msg_t* m = uedp_msg_alloc(TASK_NORM_AI2, SIG_FEATURES_READY, sizeof(void*));
-                if (m) {
-                  uedp_task_norm_post_msg(TASK_NORM_AI2, m);
+                for (uint32_t k = 0; k < 513; ++k) {
+                  float re = fft_out[k].r;
+                  float im = fft_out[k].i;
+                  float mag = sqrtf(re * re + im * im);
+                  float amp = mag * ((k == 0 || k == 512) ? scale_dc : scale_ac);
+
+                  gda_avg_mag[k] += amp;
+                  if (is_loudest) 
+                    gda_loudest_mag[k] = amp;
+
+                  // Tích lũy năng lượng dải tần số cao (2kHz - 8kHz) để bắt lỗi ổ bi
+                  // Bin k tương ứng với: freq = k * 32000 / 1024 = k * 31.25 Hz
+                  if (k >= 64 && k <= 256)
+                    high_band_energy += amp;
+                }
+                gda_fft_frame_count++;
+          - actv: # NOTE - Anomaly detection on frequency band for SPV
+              kind: c_stmt
+              code: |
+                if (high_band_energy > 50000.0f) {
+                  uedp_msg_t* abn_msg = uedp_msg_alloc(TASK_NORM_SPV, SIG_DATA_ABNOMALLY, sizeof(float));
+                  if (abn_msg) {
+                    uedp_msg_set_data_val(abn_msg, &high_band_energy, sizeof(float));
+                    uedp_task_norm_post_msg(TASK_NORM_SPV, abn_msg);
+                  }
                 }
     <<: *tnorm3-ank
 
