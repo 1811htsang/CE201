@@ -1,0 +1,98 @@
+tnorms:
+  '1':
+    tsm_resrc:
+      states: []
+      state_trans: []
+    fsm_resrc:
+      states: []
+    id_symbol: TASK_NORM_USR
+    queue_name: tnorm_usr_msgq
+    handler: tnorm_usr_nhler
+    hex_val: '0xe3'
+  '2':
+    tsm_resrc:
+      states: []
+      state_trans: []
+    fsm_resrc:
+      states:
+      - fsm_tnorm_acq_state_trigger
+      - fsm_tnorm_acq_state_warmup
+      - fsm_tnorm_acq_state_streaming
+      - fsm_tnorm_acq_state_idle
+      object: fsm_tnorm_acq
+    id_symbol: TASK_NORM_ACQ
+    queue_name: tnorm_acq_msgq
+    handler: tnorm_acq_nhler
+    hex_val: '0xe4'
+  '3':
+    tsm_resrc:
+      states: []
+      state_trans: []
+    fsm_resrc:
+      states: []
+    id_symbol: TASK_NORM_DSP
+    queue_name: tnorm_dsp_msgq
+    handler: tnorm_dsp_nhler
+    hex_val: '0xe5'
+  '4':
+    tsm_resrc:
+      states: []
+      state_trans: []
+    fsm_resrc:
+      states: []
+    id_symbol: TASK_NORM_AI2
+    queue_name: tnorm_ai2_msgq
+    handler: tnorm_ai2_nhler
+    hex_val: '0xe6'
+  '5':
+    tsm_resrc:
+      states:
+      - tsm_task_spv_state_healthy
+      - tsm_task_spv_state_alarm
+      state_trans:
+      - tsm_task_spv_state_healthy_trans
+      - tsm_task_spv_state_alarm_trans
+      object: tsm_task_spv
+      table: tsm_task_spv_tbl
+    fsm_resrc:
+      states: []
+    id_symbol: TASK_NORM_SPV
+    queue_name: tnorm_spv_msgq
+    handler: tnorm_spv_nhler
+    hex_val: '0xe7'
+tpolls:
+  '1':
+    id_symbol: TASK_POLL_LED
+    handler: tpoll_led
+    hex_val: '0xd0'
+sigs:
+  '1':
+    id_symbol: SIG_USR_START
+    hex_val: '0x1'
+  '2':
+    id_symbol: SIG_USR_STOP
+    hex_val: '0x2'
+  '3':
+    id_symbol: SIG_DMA_CALL
+    hex_val: '0x3'
+  '4':
+    id_symbol: SIG_TIMER_TRIGGER
+    hex_val: '0x4'
+  '5':
+    id_symbol: SIG_FRAME_READY
+    hex_val: '0x5'
+  '6':
+    id_symbol: SIG_FEATURE_READY
+    hex_val: '0x6'
+  '7':
+    id_symbol: SIG_DIAG_RESULT
+    hex_val: '0x7'
+  '8':
+    id_symbol: SIG_WARMUP_TIMEOUT
+    hex_val: '0x8'
+  '9':
+    id_symbol: SIG_THRESHHOLD_TRIGGER
+    hex_val: '0x9'
+  '10':
+    id_symbol: SIG_DATA_ABNOMALLY
+    hex_val: '0xa'
