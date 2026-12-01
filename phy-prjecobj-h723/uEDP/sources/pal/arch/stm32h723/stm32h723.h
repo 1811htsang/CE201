@@ -3,6 +3,7 @@
   #define __STM32H723_H__
 
   //ANCHOR - Khai báo các thư viện cần thiết cho ứng dụng
+  #include <stdbool.h>
   #include "pal_core.h"
   #include "stm32h7xx_hal.h"
 
@@ -34,6 +35,8 @@
    */
   void stm32h723_uart_bind(UART_HandleTypeDef* huart);
 
+  RETR_STAT stm32h723_uart_write_blocking(const uint8_t* data, ui16 length, ui32 timeout_ms);
+
   void stm32h723_get_dma_spi1_tx_inst(DMA_HandleTypeDef* instance);
 
   void stm32h723_get_dma_spi1_rx_inst(DMA_HandleTypeDef* instance);
@@ -41,7 +44,7 @@
   /** ANCHOR - I2S1 (SPI1) API
    * @attention hi2s phải là handle đã được HAL_I2S_Init() bởi CubeIDE (MX_I2S1_Init)
    * @attention buf phải nằm trong RAM DMA-accessible (RAM_D1/D2/D3), không dùng DTCMRAM
-   * @attention size dùng đơn vị của HAL_I2S_Receive_DMA (chưa xác minh với 24-bit, cần kiểm tra trên phần cứng)
+  * @attention transfer_words là số phần tử DMA; với cấu hình 24-bit, buffer phải là uint32_t và DMA phải dùng WORD alignment.
    * @attention callback chạy trong ngữ cảnh ISR, chỉ gọi các hàm ISR-safe
    */
   typedef enum stm32h723_i2s_event {
@@ -56,9 +59,13 @@
 
   void stm32h723_i2s_set_rx_callback(stm32h723_i2s_rx_cb_t cb);
 
-  RETR_STAT stm32h723_i2s_rx_start(ui32* buf, ui16 samples);
+  RETR_STAT stm32h723_i2s_rx_start(ui32* buf, ui16 transfer_words);
 
   RETR_STAT stm32h723_i2s_rx_stop(void);
+
+  void stm32h723_led_set(bool on);
+
+  void stm32h723_systick_tick(void);
 
   /** ANCHOR - OCTOSPI1 API
    * @attention hospi phải là handle đã được HAL_OSPI_Init() và HAL_OSPIM_Config() bởi CubeIDE (MX_OCTOSPI1_Init)

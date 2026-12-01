@@ -1,9 +1,9 @@
 //ANCHOR - Architecture-specific implementation for stm32h723 microcontroller
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <stdbool.h>
 #include "stm32h723.h"
+#include "main.h"
 #include "uedp_core.h"
 #include "uedp_task.h"
 #include "uedp_msg.h"
@@ -33,6 +33,8 @@ extern void uedp_timer_tick(void);
 extern UART_HandleTypeDef hlpuart1;
 extern I2S_HandleTypeDef hi2s1;
 
+static void stm32h723_log_output(uedp_itnlog_entry_t* entry);
+
 //ANCHOR - Implementation cho uedp_core.h
 
 sta ui8 is_inited = 0x0u;
@@ -43,6 +45,7 @@ void uedp_core_init(void) {
   uedp_gdp_init();
   uedp_timer_init();
   uedp_itnlog_init();
+  pal_logdp_register(stm32h723_log_output);
   uedp_itnlog_set_output(&stm32h723_log_alloc);
   is_inited = 0x1u;
 }
@@ -51,7 +54,8 @@ void uedp_core_init(void) {
 
 //ANCHOR - GVI for PRIMASK register
 
-sta ui32 primask_gvi = 0x0u;
+sta ui32 critical_depth = 0u;
+sta ui32 critical_saved_primask = 0u;
 
 void pal_core_init(void) {
   stm32h723_config_exti_swisr();
@@ -61,13 +65,22 @@ void pal_core_init(void) {
 
 //NOTE - not an optimal solution, but currently usable
 void pal_enter_critical(void) {
+  ui32 primask = __get_PRIMASK();
   __disable_irq();
-  primask_gvi = __get_PRIMASK();
+  if (critical_depth == 0u) {
+    critical_saved_primask = primask;
+  }
+  critical_depth++;
 }
 
 void pal_exit_critical(void) {
-  __enable_irq();
-  __set_PRIMASK(primask_gvi);
+  if (critical_depth == 0u) {
+    return;
+  }
+  critical_depth--;
+  if (critical_depth == 0u) {
+    __set_PRIMASK(critical_saved_primask);
+  }
 }
 
 ui8 pal_math_get_highest_bit32(ui32 mask) {
@@ -130,16 +143,26 @@ sta EXTI_ConfigTypeDef EXTI_L0_config = {
 };
 
 void stm32h723_config_exti_swisr(void) {
-  HAL_EXTI_SetConfigLine(&EXTI_L0_handler, &EXTI_L0_config);
+  if (HAL_EXTI_SetConfigLine(&EXTI_L0_handler, &EXTI_L0_config) != HAL_OK) {
+    return;
+  }
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 5U, 0U);
+  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+}
+
+void EXTI0_IRQHandler(void) {
+  HAL_EXTI_IRQHandler(&EXTI_L0_handler);
 }
 
 void stm32h723_trigger_swisr(ui32 IRQnum) {
+  (void)IRQnum;
   HAL_EXTI_GenerateSWI(&EXTI_L0_handler);
 }
 
-void SysTick_Handler(void) {
-  HAL_IncTick();
-  if (is_inited) uedp_timer_tick();
+void stm32h723_systick_tick(void) {
+  if (is_inited != 0u) {
+    uedp_timer_tick();
+  }
 }
 
 __attribute__((naked)) void HardFault_Handler(void) {
@@ -200,8 +223,8 @@ UEDP_ATTR_UNUSED void internal_hardfault_decoder(uint32_t *stack) {
   (void)r0; (void)r1; (void)r2; (void)r3; (void)r12; (void)psr;
   (void)cfsr; (void)hfsr; (void)dfsr; (void)afsr; (void)mmfar; (void)bfar;
 
-  // STUB - add itnlog here
-  uedp_itnlog_log(HAL_GetTick(), ITNLOG_LEVEL_FATAL, ITNLOG_TAG_FCR, (const char*)hfsr);
+  /* Do not pass register contents as a string pointer to itnlog: that would
+   * dereference an arbitrary address while already handling a fault. */
 
   // STUB - add persistent log here with Backup Data Registers or external flash memory
 
@@ -236,8 +259,11 @@ sta const uedp_itnlog_entry_t default_entry = {
 sta uedp_itnlog_entry_t logdp_entry = default_entry;
 
 void stm32h723_log_alloc(const char* param) {
+  if (param == NULL) {
+    return;
+  }
   logdp_entry.msg = param;
-  logdp_entry.tmstmp = stm32h723_get_tick();
+  logdp_entry.tmstmp = (ui16)stm32h723_get_tick();
   logdp_entry.hash = crc8((uint8_t*)param, strlen(param), 0xB4);
   pal_logdp_dispatch(&logdp_entry);
 }
@@ -258,7 +284,9 @@ sta DMA_HandleTypeDef i_hdma_spi1_rx;
 //ANCHOR - Add functions to get peripheral instances
 
 void stm32h723_get_i2c_inst(I2C_HandleTypeDef* instance) {
-  i_hi2c1.Instance = (I2C_TypeDef*)instance;
+  if (instance != NULL) {
+    i_hi2c1 = *instance;
+  }
 }
 
 void stm32h723_uart_bind(UART_HandleTypeDef* huart) {
@@ -281,6 +309,14 @@ RETR_STAT stm32h723_uart_init(void) {
   return STAT_OK;
 }
 
+RETR_STAT stm32h723_uart_write_blocking(const uint8_t* data, ui16 length, ui32 timeout_ms) {
+  if (i_hlpuart1 == NULL || data == NULL || length == 0u) {
+    return STAT_ERROR;
+  }
+  return (HAL_UART_Transmit(i_hlpuart1, (uint8_t*)data, length, timeout_ms) == HAL_OK)
+      ? STAT_OK : STAT_ERROR;
+}
+
 sta void internal_uart_transmit(const uint8_t* data, ui16 size) {
   if (i_hlpuart1 == NULL || data == NULL || size == 0) return;
   (void)HAL_UART_Transmit(i_hlpuart1, (uint8_t*)data, size, UART_TX_TIMEOUT_MS);
@@ -294,27 +330,23 @@ void stm32h723_i2s_set_rx_callback(stm32h723_i2s_rx_cb_t cb) {
   i2s_rx_cb = cb;
 }
 
-RETR_STAT stm32h723_i2s_rx_start(ui32* buf, ui16 size) {
-  if (i_hi2s1 == NULL || buf == NULL || size == 0) return STAT_ERROR;
-  if (HAL_I2S_Receive_DMA(i_hi2s1, (uint16_t*)buf, size) != HAL_OK) return STAT_ERROR;
+RETR_STAT stm32h723_i2s_rx_start(ui32* buf, ui16 transfer_words) {
+  if (i_hi2s1 == NULL || buf == NULL || transfer_words == 0u ||
+      i_hi2s1->hdmarx == NULL || i_hi2s1->State != HAL_I2S_STATE_READY) {
+    return STAT_ERROR;
+  }
+  if (HAL_I2S_Receive_DMA(i_hi2s1, (uint16_t*)buf, transfer_words) != HAL_OK) return STAT_ERROR;
   return STAT_OK;
-}
-
-sta void internal_i2s_abort_done(DMA_HandleTypeDef* hdma) {
-  (void)hdma;
-  if (i_hi2s1 == NULL) return;
-  CLEAR_BIT(i_hi2s1->Instance->CFG1, SPI_CFG1_RXDMAEN);
-  __HAL_I2S_DISABLE(i_hi2s1);
-  i_hi2s1->RxXferCount = 0U;
-  i_hi2s1->State = HAL_I2S_STATE_READY;
 }
 
 RETR_STAT stm32h723_i2s_rx_stop(void) {
   if (i_hi2s1 == NULL || i_hi2s1->hdmarx == NULL) return STAT_ERROR;
-  if (i_hi2s1->State != HAL_I2S_STATE_BUSY_RX) return STAT_ERROR;
-  i_hi2s1->hdmarx->XferAbortCallback = internal_i2s_abort_done;
-  if (HAL_DMA_Abort_IT(i_hi2s1->hdmarx) != HAL_OK) return STAT_ERROR;
-  return STAT_OK;
+  if (i_hi2s1->State == HAL_I2S_STATE_READY) return STAT_OK;
+  return (HAL_I2S_DMAStop(i_hi2s1) == HAL_OK) ? STAT_OK : STAT_ERROR;
+}
+
+void stm32h723_led_set(bool on) {
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
 void HAL_I2S_RxHalfCpltCallback(I2S_HandleTypeDef* hi2s) {
@@ -329,6 +361,8 @@ void HAL_I2S_RxCpltCallback(I2S_HandleTypeDef* hi2s) {
 
 void HAL_I2S_ErrorCallback(I2S_HandleTypeDef* hi2s) {
   if (hi2s != i_hi2s1 || i2s_rx_cb == NULL) return;
+  __IO uint32_t status = hi2s->Instance->SR;
+  (void)status;
   i2s_rx_cb(STM32H723_I2S_RX_ERROR);
 }
 
@@ -388,6 +422,14 @@ pal_rprintf_service_t svc = {
   &stm32h723_uart_write,
   &stm32h723_uart_isready
 };
+
+static void stm32h723_log_output(uedp_itnlog_entry_t* entry) {
+  if (entry == NULL) {
+    return;
+  }
+  svc.entry = *entry;
+  pal_rprintf_flush_entry(&svc);
+}
 
 // STUB - In stm32f1xx_it.c has implement IRQ for DMA so no need to reinvent
 
