@@ -45,8 +45,9 @@
    * @attention callback chạy trong ngữ cảnh ISR, chỉ gọi các hàm ISR-safe
    */
   typedef enum stm32h723_i2s_event {
-    STM32H723_I2S_RX_DONE  = 0x00U,
-    STM32H723_I2S_RX_ERROR = 0x01U
+    STM32H723_I2S_RX_DONE      = 0x00U,
+    STM32H723_I2S_RX_ERROR     = 0x01U,
+    STM32H723_I2S_RX_HALF_DONE = 0x02U
   } stm32h723_i2s_event_t;
 
   typedef void (*stm32h723_i2s_rx_cb_t)(stm32h723_i2s_event_t event);

@@ -10,7 +10,6 @@
 #include "uedp_timer.h"
 #include "uedp_itnlog.h"
 #include "uedp_fcr.h"
-#include "fifo.h"
 
 //ANCHOR - Khai báo thư viện encrypt
 #include "libcrc8.h"
@@ -30,6 +29,9 @@
 //CRITICAL - Đảm bảo phải có ủy quyền timer_tick để gắn vào timer phần cứng
 
 extern void uedp_timer_tick(void);
+
+extern UART_HandleTypeDef hlpuart1;
+extern I2S_HandleTypeDef hi2s1;
 
 //ANCHOR - Implementation cho uedp_core.h
 
@@ -53,6 +55,8 @@ sta ui32 primask_gvi = 0x0u;
 
 void pal_core_init(void) {
   stm32h723_config_exti_swisr();
+  stm32h723_uart_bind(&hlpuart1);
+  stm32h723_i2s_bind(&hi2s1);
 }
 
 //NOTE - not an optimal solution, but currently usable
@@ -240,7 +244,7 @@ void stm32h723_log_alloc(const char* param) {
 
 //ANCHOR - Add instance for stm32h723 peripheral handles
 
-sta UART_HandleTypeDef* i_huart1 = NULL;
+sta UART_HandleTypeDef* i_hlpuart1 = NULL;
 
 sta I2C_HandleTypeDef i_hi2c1;
 
@@ -258,7 +262,7 @@ void stm32h723_get_i2c_inst(I2C_HandleTypeDef* instance) {
 }
 
 void stm32h723_uart_bind(UART_HandleTypeDef* huart) {
-  i_huart1 = huart;
+  i_hlpuart1 = huart;
 }
 
 void stm32h723_get_dma_spi1_tx_inst(DMA_HandleTypeDef* instance) {
@@ -269,70 +273,17 @@ void stm32h723_get_dma_spi1_rx_inst(DMA_HandleTypeDef* instance) {
   i_hdma_spi1_rx = *instance;
 }
 
-//ANCHOR - Define buffer size for DMA TX/RX
-
-#define RX_BUF_SIZE (ui16)64u
-#define TX_BUF_SIZE (ui16)64u
-#define TX_QUEUE_SIZE (ui16)256u
-
-//ANCHOR - Define buffer for DMA TX/RX communication
-/** NOTE
- * Due to the hardware is single core, there fore we only track for single instance of rx/tx-buf.
- * However, the race condition is the Task-ISR context switch may cause the data loss if the buffer is not processed in time.
- * Therefore, we need to add a task only for processing the rx/tx buffer to avoid data loss.
- * The buffer size is defined as 64 bytes, which is enough for most of the use cases. 
- * If the user needs more buffer size, they can change the RX_BUF_SIZE and TX_BUF_SIZE macros.
- */
-
-sta uint8_t rx_buf[RX_BUF_SIZE];
-sta uint8_t tx_buf[TX_BUF_SIZE];
-sta uint8_t tx_queue_mem[TX_QUEUE_SIZE];
-sta fifo_t tx_queue;
+//ANCHOR - Timeout cho UART TX blocking (đồng bộ với pacup)
+#define UART_TX_TIMEOUT_MS 100U
 
 RETR_STAT stm32h723_uart_init(void) {
-  if (i_huart1 == NULL || i_huart1->hdmatx == NULL || i_huart1->hdmarx == NULL) return STAT_ERROR;
-  fifo_init(&tx_queue, tx_queue_mem, TX_QUEUE_SIZE, sizeof(uint8_t));
-  __HAL_DMA_DISABLE_IT(i_huart1->hdmatx, DMA_IT_HT);
-  __HAL_DMA_DISABLE_IT(i_huart1->hdmarx, DMA_IT_HT);
-  if (HAL_UARTEx_ReceiveToIdle_DMA(i_huart1, rx_buf, RX_BUF_SIZE) != HAL_OK) return STAT_ERROR;
+  if (i_hlpuart1 == NULL) return STAT_ERROR;
   return STAT_OK;
 }
 
-sta void internal_uart_tx_start_next(void) {
-  ui16 chunk = 0;
-  while (chunk < TX_BUF_SIZE) {
-    uint8_t byte;
-    if (fifo_get(&tx_queue, &byte) != RET_FIFO_OK) break;
-    tx_buf[chunk++] = byte;
-  }
-  if (chunk == 0) return;
-  if (HAL_UART_Transmit_DMA(i_huart1, tx_buf, chunk) != HAL_OK) {
-    fifo_init(&tx_queue, tx_queue_mem, TX_QUEUE_SIZE, sizeof(uint8_t));
-  }
-}
-
-sta RETR_STAT internal_uart_tx_enqueue(const uint8_t* data, ui16 size) {
-  if (i_huart1 == NULL || data == NULL) return STAT_ERROR;
-  pal_enter_critical();
-  if (fifo_available(&tx_queue) + size > TX_QUEUE_SIZE) {
-    pal_exit_critical();
-    return STAT_ERROR;
-  }
-  for (ui16 i = 0; i < size; i++) {
-    fifo_put(&tx_queue, (void*)&data[i]);
-  }
-  if (i_huart1->gState == HAL_UART_STATE_READY) {
-    internal_uart_tx_start_next();
-  }
-  pal_exit_critical();
-  return STAT_OK;
-}
-
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef* huart) {
-  if (huart != i_huart1) return;
-  pal_enter_critical();
-  internal_uart_tx_start_next();
-  pal_exit_critical();
+sta void internal_uart_transmit(const uint8_t* data, ui16 size) {
+  if (i_hlpuart1 == NULL || data == NULL || size == 0) return;
+  (void)HAL_UART_Transmit(i_hlpuart1, (uint8_t*)data, size, UART_TX_TIMEOUT_MS);
 }
 
 void stm32h723_i2s_bind(I2S_HandleTypeDef* hi2s) {
@@ -364,6 +315,11 @@ RETR_STAT stm32h723_i2s_rx_stop(void) {
   i_hi2s1->hdmarx->XferAbortCallback = internal_i2s_abort_done;
   if (HAL_DMA_Abort_IT(i_hi2s1->hdmarx) != HAL_OK) return STAT_ERROR;
   return STAT_OK;
+}
+
+void HAL_I2S_RxHalfCpltCallback(I2S_HandleTypeDef* hi2s) {
+  if (hi2s != i_hi2s1 || i2s_rx_cb == NULL) return;
+  i2s_rx_cb(STM32H723_I2S_RX_HALF_DONE);
 }
 
 void HAL_I2S_RxCpltCallback(I2S_HandleTypeDef* hi2s) {
@@ -406,15 +362,15 @@ RETR_STAT stm32h723_ospi_receive(OSPI_RegularCmdTypeDef* cmd, ui8* data, ui32 si
 
 void stm32h723_uart_putc(unsigned char c) {
   uint8_t byte = c;
-  internal_uart_tx_enqueue(&byte, 1);
+  internal_uart_transmit(&byte, 1);
 }
 
 void stm32h723_uart_write(const uint8_t* data, ui16 len) {
-  internal_uart_tx_enqueue(data, len);
+  internal_uart_transmit(data, len);
 }
 
 bool stm32h723_uart_isready() {
-  return i_huart1 != NULL && i_huart1->gState != HAL_UART_STATE_RESET;
+  return i_hlpuart1 != NULL && i_hlpuart1->gState != HAL_UART_STATE_RESET;
 }
 
 sta const uedp_itnlog_entry_t rprintf_entry = default_entry;
