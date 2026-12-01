@@ -27,6 +27,12 @@ file(GLOB_RECURSE CORE_SRCS
   "sources/common/encryp/libcrc8/*.c"
 )
 file(GLOB COMMON_XPRINTF_SRCS "sources/common/xprintf/*.c")
+
+# Supplemental firmware sources and include paths live in a separate,
+# user-editable file so board/application integrations can be customized.
+set(UEDP_PROJECT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+include("${UEDP_PROJECT_DIR}/cmake/firmware-extra.cmake")
+
 file(GLOB APP_SRCS "sources/app/app.c")
 if (PLAT STREQUAL "LINUX")
   list(APPEND APP_SRCS "sources/pal/arch/linux/main.c")
@@ -50,6 +56,7 @@ if (PLAT STREQUAL "TEST")
 elseif(PLAT STREQUAL "LINUX")
   message(STATUS "[INFO]: Configuring for Linux Simulation...")
   set(PAL_PLATFORM_SRCS "sources/pal/arch/linux/linux.c")
+  set(PLATFORM_LIBS pthread m)
   add_compile_definitions(LINUX_PLATFORM)
 elseif(PLAT STREQUAL "STM32F103")
   set(MCU_FLAGS "-mcpu=cortex-m3 -mthumb -Os -ffunction-sections -fdata-sections")
@@ -167,6 +174,7 @@ endif()
 # ANCHOR - Gom TẤT CẢ file nguồn
 set(SOURCES
   ${CORE_SRCS}
+  ${UEDP_EXTRA_SOURCES}
   ${COMMON_XPRINTF_SRCS}
   ${APP_SRCS}
   ${PAL_SERVICE_SRCS}
@@ -201,6 +209,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   "sources/pal/service/rprintf/"
   "sources/app/config/"
   "sources/app/declaration/"
+  ${UEDP_EXTRA_INCLUDE_DIRS}
   "${CMAKE_CURRENT_SOURCE_DIR}"
   ${MCU_INCLUDE_DIRS}
 )
