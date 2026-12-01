@@ -59,6 +59,7 @@
   #define SIG_WARMUP_TIMEOUT   (0x08u)
   #define SIG_THRESHHOLD_TRIGGER (0x09u)
   #define SIG_DATA_ABNOMALLY   (0x0Au)
+  #define SIG_DMA_ERROR        (0x0Bu)
   
   /** ANCHOR - Khai báo message queue cho các tác vụ
    * @note Mỗi tác vụ sẽ có một hàng đợi tin nhắn riêng biệt
@@ -71,11 +72,11 @@
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2
    */
   
-  extern uedp_msg_t* tnorm_usr_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];
-  extern uedp_msg_t* tnorm_acq_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];
-  extern uedp_msg_t* tnorm_dsp_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];
-  extern uedp_msg_t* tnorm_ai2_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];
-  extern uedp_msg_t* tnorm_spv_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];
+  extern uedp_msg_t* tnorm_usr_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
+  extern uedp_msg_t* tnorm_acq_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
+  extern uedp_msg_t* tnorm_dsp_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
+  extern uedp_msg_t* tnorm_ai2_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
+  extern uedp_msg_t* tnorm_spv_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
   
   /** ANCHOR - Khai báo biến đếm hoạt động của hệ thống
    * @attention Nên khuyến khích sử dụng biến này để theo dõi số lượng hành động 
@@ -108,6 +109,8 @@
   
   void tsm_task_spv_state_alarm_ntry(uedp_msg_t* msg);
   void tsm_task_spv_state_alarm_exit(uedp_msg_t* msg);
+  void tsm_task_spv_state_warning_ntry(uedp_msg_t* msg);
+  void tsm_task_spv_state_warning_exit(uedp_msg_t* msg);
   
   void tsm_task_spv_state_healthy_ntry(uedp_msg_t* msg);
   void tsm_task_spv_state_healthy_exit(uedp_msg_t* msg);
@@ -118,6 +121,7 @@
   
   void tsm_task_spv_state_alarm_onst(uedp_msg_t* msg);
   void tsm_task_spv_state_healthy_onst(uedp_msg_t* msg);
+  void tsm_task_spv_state_warning_onst(uedp_msg_t* msg);
   
   /** ANCHOR - Khai báo các state_handler cho các trạng thái FSM (nếu có)
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2

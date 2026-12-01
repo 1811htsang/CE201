@@ -44,6 +44,7 @@
   
    extern tsm_trans_t tsm_task_spv_state_healthy_trans[]; 
    extern tsm_trans_t tsm_task_spv_state_alarm_trans[]; 
+  extern tsm_trans_t tsm_task_spv_state_warning_trans[];
   
   /** ANCHOR - Định nghĩa bảng TSM cho task
    * @note Với n state thì có n entry trong bảng TSM

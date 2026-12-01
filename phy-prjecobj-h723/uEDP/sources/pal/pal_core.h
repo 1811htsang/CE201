@@ -28,7 +28,6 @@
   #define ui16 uint16_t
   #define ui32 uint32_t
   #define ui64 uint64_t
-  #define i int
   #define i8 int8_t
   #define i16 int16_t
   #define i32 int32_t
