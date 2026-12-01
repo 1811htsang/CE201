@@ -58,7 +58,7 @@
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2
    */
   
-  {% for msgq in msgq_defs %}extern uedp_msg_t* {{msgq}}_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];
+  {% for msgq in msgq_defs %}extern uedp_msg_t* {{msgq}}_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
   {% endfor %}
   /** ANCHOR - Khai báo biến đếm hoạt động của hệ thống
    * @attention Nên khuyến khích sử dụng biến này để theo dõi số lượng hành động 

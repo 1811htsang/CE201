@@ -23,7 +23,7 @@ uint32_t system_action_count = 0x0u;
 
 //ANCHOR - Khai báo message queue cho các task
 {% for item in queue_items -%}
-uedp_msg_t* {{ item.name }}[UEDP_MSG_BLANK_QUEUE_SIZE];
+uedp_msg_t* {{ item.name }}[UEDP_TASK_MSG_QUEUE_SIZE];
 {% endfor %}
 //ANCHOR - Khai báo các biến toàn cục GDA
 //NOTE - Sample `int x = 1;` or `char str[20] = "Hello";` or `float f = 3.14;`
