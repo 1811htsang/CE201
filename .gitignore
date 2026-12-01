@@ -67,3 +67,6 @@ __pycache__/gitsp.cpython-313.pyc
 
 # MFCC build directory
 libmfcc/build
+
+# uEDP build directory
+phy-prjecobj-h723/uEDP/build-linux/**

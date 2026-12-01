@@ -30,8 +30,8 @@ def task_norm_declaration(num_tasks_norm, num_tsm_states_list, num_fsm_states_li
     kconfig_content.append(f'\t\t\tdepends on DECL_TASK_NORM_{i}_NAME != ""\n')
     kconfig_content.append(f'\t\t\thelp\n')
     kconfig_content.append(f'\t\t\t\tThis is the name of task norm message queue.\n')
-    kconfig_content.append(f'\t\t\t\tFormat output as extern uedp_msg_t* <value>_msgq[UEDP_MSG_BLANK_QUEUE_SIZE];.\n')
-    kconfig_content.append(f'\t\t\t\tUsually prefer eg. `tnorm_a` to produce `tnorm_a_msgq[UEDP_MSG_BLANK_QUEUE_SIZE]`.\n')
+    kconfig_content.append(f'\t\t\t\tFormat output as extern uedp_msg_t* <value>_msgq[UEDP_TASK_MSG_QUEUE_SIZE];.\n')
+    kconfig_content.append(f'\t\t\t\tUsually prefer eg. `tnorm_a` to produce `tnorm_a_msgq[UEDP_TASK_MSG_QUEUE_SIZE]`.\n')
 
     # NOTE - Config handler name
     kconfig_content.append(f'\t\tconfig DECL_NORM_HANDLER_{i}_NAME') 

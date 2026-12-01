@@ -42,8 +42,8 @@
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2
    */
   
-   extern tsm_trans_t tsm_task_spv_state_healthy_trans[]; 
-   extern tsm_trans_t tsm_task_spv_state_alarm_trans[]; 
+  extern tsm_trans_t tsm_task_spv_state_healthy_trans[]; 
+  extern tsm_trans_t tsm_task_spv_state_alarm_trans[]; 
   extern tsm_trans_t tsm_task_spv_state_warning_trans[];
   
   /** ANCHOR - Định nghĩa bảng TSM cho task
@@ -57,7 +57,7 @@
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2
    */
   
-   extern tsm_state_desc_t tsm_task_spv_tbl[]; 
+  extern tsm_state_desc_t tsm_task_spv_tbl[]; 
   
   /** ANCHOR - Định nghĩa TSM object cho tác vụ
    * @note Với n tác vụ sử dụng TSM thì có n định nghĩa TSM.
@@ -67,7 +67,7 @@
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2
    */
   
-   extern uedp_tsm_t tsm_task_spv; 
+  extern uedp_tsm_t tsm_task_spv; 
   
   /** ANCHOR - Định nghĩa FSM object cho tác vụ
    * @note Với n tác vụ sử dụng FSM thì có n định nghĩa FSM.
@@ -77,6 +77,6 @@
    * @attention Xin đừng sửa đổi, tự động sinh bởi Kconfiglib và Jinja2
    */
   
-   extern uedp_fsm_t fsm_tnorm_acq; 
+  extern uedp_fsm_t fsm_tnorm_acq; 
   
 #endif //__APP_CFG_H__
