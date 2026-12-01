@@ -49,9 +49,11 @@ tnorms:
       states:
       - tsm_task_spv_state_healthy
       - tsm_task_spv_state_alarm
+      - tsm_task_spv_state_warning
       state_trans:
       - tsm_task_spv_state_healthy_trans
       - tsm_task_spv_state_alarm_trans
+      - tsm_task_spv_state_warning_trans
       object: tsm_task_spv
       table: tsm_task_spv_tbl
     fsm_resrc:
@@ -96,3 +98,6 @@ sigs:
   '10':
     id_symbol: SIG_DATA_ABNOMALLY
     hex_val: '0xa'
+  '11':
+    id_symbol: SIG_DMA_ERROR
+    hex_val: '0xb'
