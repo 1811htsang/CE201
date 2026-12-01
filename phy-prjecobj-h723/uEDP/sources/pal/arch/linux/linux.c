@@ -45,6 +45,8 @@ void internal_create_tick_thread(void);
 
 sta uint32_t i_sac = 0x0u;
 
+sta void linux_itnlog_console_output(const char* line);
+
 //ANCHOR - Implementation cho uedp_core.h
 
 void uedp_core_init(void) {
@@ -52,7 +54,16 @@ void uedp_core_init(void) {
   uedp_msg_pool_init();
   uedp_timer_init();
   uedp_itnlog_init();
+  uedp_itnlog_set_output(linux_itnlog_console_output);
   internal_create_tick_thread();
+}
+
+sta void linux_itnlog_console_output(const char* line) {
+  if (line == NULL) {
+    return;
+  }
+  fputs(line, stdout);
+  fflush(stdout);
 }
 
 //ANCHOR - Implementation cho pal_core.h
