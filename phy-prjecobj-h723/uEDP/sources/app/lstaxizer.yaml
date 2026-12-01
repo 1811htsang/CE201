@@ -99,6 +99,9 @@ sigs:
   '11': &sig11-ank
     id_symbol: SIG_DMA_ERROR
     hex_val: '0xb'
+  '12': &sig12-ank
+    id_symbol: SIG_STORAGE_READY
+    hex_val: '0xc'
 
 pject: "PdM-AF uEDP"
 versh: "v1.1.6"

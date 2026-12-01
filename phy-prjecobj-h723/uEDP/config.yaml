@@ -101,3 +101,6 @@ sigs:
   '11':
     id_symbol: SIG_DMA_ERROR
     hex_val: '0xb'
+  '12':
+    id_symbol: SIG_STORAGE_READY
+    hex_val: '0xc'
