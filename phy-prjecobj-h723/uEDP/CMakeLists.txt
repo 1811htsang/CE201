@@ -207,6 +207,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   "sources/pal/service/memrp/"
   "sources/pal/service/logdp/"
   "sources/pal/service/rprintf/"
+  "sources/pal/service/storage/"
   "sources/app/config/"
   "sources/app/declaration/"
   ${UEDP_EXTRA_INCLUDE_DIRS}
