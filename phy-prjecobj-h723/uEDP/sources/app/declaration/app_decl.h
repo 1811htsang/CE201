@@ -60,6 +60,7 @@
   #define SIG_THRESHHOLD_TRIGGER (0x09u)
   #define SIG_DATA_ABNOMALLY   (0x0Au)
   #define SIG_DMA_ERROR        (0x0Bu)
+  #define SIG_STORAGE_READY    (0x0Cu)
   
   /** ANCHOR - Khai báo message queue cho các tác vụ
    * @note Mỗi tác vụ sẽ có một hàng đợi tin nhắn riêng biệt

@@ -16,6 +16,7 @@
 #include "uedp_timer.h"
 #include "kiss_fftr.h"
 #include "mfcc.h"
+#include "pal_storage.h"
   #if defined(LINUX_PLATFORM)
   #include "specific.h"
   typedef specific_i2s_event_t app_i2s_event_t;
@@ -78,6 +79,9 @@
 #endif
 
 #define I2S_DMA_SAMPLES              2048U
+#define I2S_SAMPLE_RATE              32000U
+#define RECORDING_SECONDS            10U
+#define RECORDING_SAMPLES            (I2S_SAMPLE_RATE * RECORDING_SECONDS)
 #define I2S_DMA_HALF_WORDS           (I2S_DMA_SAMPLES / 2U)
 #define I2S_DMA_HALF_SAMPLE_LENGTH   I2S_DMA_HALF_WORDS
 #define I2S_AUDIO_BLOCK_SAMPLES      (I2S_DMA_HALF_WORDS / 2U)
@@ -85,8 +89,19 @@
 #define FFT_SIZE                     1024U
 #define FFT_BINS                     ((FFT_SIZE / 2U) + 1U)
 #define MFCC_WS_BYTES                (104U * 1024U)
+#define RECORD_RING_SAMPLES          16384U
+#define STORAGE_WRITE_SAMPLES        2048U
+#define STORAGE_IO_BYTES             (STORAGE_WRITE_SAMPLES * sizeof(i16))
+
+#define RECORD_BIN_NAME              "i2s_32k_10s.bin"
+#define RECORD_WAV_NAME              "i2s_32k_10s.wav"
+#define RECORD_CSV_NAME              "i2s_32k_10s.csv"
+#define RECORD_FFT_CSV_NAME          "i2s_32k_fft.csv"
+#define RECORD_MFCC_TXT_NAME         "i2s_32k_mfcc.txt"
+#define APP_DMA_BUFFER               __attribute__((section(".dma_buffer"), aligned(32)))
 
 sta vol ui8 gdp_acq_error;
+sta vol ui32 gdp_sample_count = 0U;
  static const char* app_fatal_reason = "I2S audio queue or task error";
 
 __attribute__((section(".dma_buffer"), aligned(32)))
@@ -111,6 +126,43 @@ sta mfcc_context_t mfcc_ctx;
 sta mfcc_config_t mfcc_cfg;
 sta ui8 mfcc_ws[MFCC_WS_BYTES] __attribute__((aligned(4)));
 sta float frame_f32[FFT_SIZE];
+sta i16 record_ring[RECORD_RING_SAMPLES];
+sta vol ui32 record_ring_head = 0U;
+sta vol ui32 record_ring_tail = 0U;
+sta vol ui8 record_capture_stopped = 0U;
+sta vol ui8 record_file_open = 0U;
+sta vol ui8 record_storage_mounted = 0U;
+sta vol ui8 record_start_pending = 0U;
+sta vol ui8 record_export_complete = 0U;
+sta pal_storage_file_t record_bin_file = NULL;
+sta float fft_export_loudest[FFT_BINS];
+
+sta bool fn_storage_begin_recording(void);
+sta bool fn_storage_pump_recording(void);
+sta bool fn_storage_work_pending(void);
+sta void fn_storage_abort(void);
+sta bool fn_storage_generate_outputs(void);
+sta bool fn_storage_write_exact(pal_storage_file_t file, const void* data, size_t size);
+sta void fn_write_le16(ui8* dst, ui16 value);
+sta void fn_write_le32(ui8* dst, ui32 value);
+sta bool fn_format_fixed2(char* buffer, size_t size, float value);
+sta void fn_storage_ocesvc_handler(ocesvc_t* service);
+sta void fn_itnlog_ocesvc_handler(ocesvc_t* service);
+
+sta ocesvc_t storage_ocesvc = {
+  .dbugid = 1U,
+  .state = OCESVC_STATE_IDLE,
+  .handler = fn_storage_ocesvc_handler,
+  .context = NULL,
+  .next = NULL
+};
+sta ocesvc_t itnlog_ocesvc = {
+  .dbugid = 2U,
+  .state = OCESVC_STATE_IDLE,
+  .handler = fn_itnlog_ocesvc_handler,
+  .context = NULL,
+  .next = NULL
+};
 
 sta i32 fn_decode_I2S_24bit(ui32 raw_sample) {
   return (i32)raw_sample >> 8;
@@ -171,6 +223,404 @@ sta void fn_i2s_rx_callback(app_i2s_event_t event) {
   }
 }
 
+sta bool fn_storage_write_exact(pal_storage_file_t file, const void* data, size_t size) {
+  size_t written = 0U;
+  return pal_storage_write(file, data, size, &written) == STAT_OK && written == size;
+}
+
+sta void fn_write_le16(ui8* dst, ui16 value) {
+  dst[0] = (ui8)(value & 0xFFU);
+  dst[1] = (ui8)(value >> 8);
+}
+
+sta void fn_write_le32(ui8* dst, ui32 value) {
+  dst[0] = (ui8)(value & 0xFFU);
+  dst[1] = (ui8)((value >> 8) & 0xFFU);
+  dst[2] = (ui8)((value >> 16) & 0xFFU);
+  dst[3] = (ui8)((value >> 24) & 0xFFU);
+}
+
+sta bool fn_format_fixed2(char* buffer, size_t size, float value) {
+  i32 scaled = (i32)lroundf(value * 100.0f);
+  i32 absolute = (scaled < 0) ? -scaled : scaled;
+  int count = snprintf(buffer, size, "%s%ld.%02ld", (scaled < 0) ? "-" : "",
+                       (long)(absolute / 100), (long)(absolute % 100));
+  return count >= 0 && (size_t)count < size;
+}
+
+sta bool fn_storage_begin_recording(void) {
+  if (pal_storage_mount() != STAT_OK) return false;
+  record_storage_mounted = 1U;
+  if (pal_storage_open(RECORD_BIN_NAME,
+                       PAL_STORAGE_WRITE | PAL_STORAGE_CREATE | PAL_STORAGE_TRUNCATE,
+                       &record_bin_file) != STAT_OK) {
+    (void)pal_storage_unmount();
+    record_storage_mounted = 0U;
+    return false;
+  }
+  record_file_open = 1U;
+  record_export_complete = 0U;
+  record_capture_stopped = 0U;
+  record_ring_head = 0U;
+  record_ring_tail = 0U;
+  gdp_sample_count = 0U;
+  return true;
+}
+
+sta bool fn_storage_pump_recording(void) {
+  APP_DMA_BUFFER sta ui8 write_buffer[STORAGE_IO_BYTES];
+
+  if (record_file_open == 0U || record_export_complete != 0U) return true;
+
+  ui32 head = record_ring_head;
+  ui32 tail = record_ring_tail;
+  ui32 available = (head - tail) & (RECORD_RING_SAMPLES - 1U);
+  if (available >= STORAGE_WRITE_SAMPLES ||
+      (record_capture_stopped != 0U && available > 0U)) {
+    ui32 count = (available > STORAGE_WRITE_SAMPLES) ? STORAGE_WRITE_SAMPLES : available;
+    for (ui32 i = 0U; i < count; ++i) {
+      fn_write_le16(&write_buffer[i * 2U], (ui16)record_ring[(tail + i) & (RECORD_RING_SAMPLES - 1U)]);
+    }
+    if (!fn_storage_write_exact(record_bin_file, write_buffer, (size_t)count * 2U)) {
+      fn_fatal("Writing capture BIN failed");
+      return false;
+    }
+    tail = (tail + count) & (RECORD_RING_SAMPLES - 1U);
+    record_ring_tail = tail;
+    available = (head - tail) & (RECORD_RING_SAMPLES - 1U);
+  }
+
+  if (record_capture_stopped != 0U && available == 0U) {
+    if (pal_storage_close(&record_bin_file) != STAT_OK) {
+      record_file_open = 0U;
+      fn_fatal("Closing capture BIN failed");
+      return false;
+    }
+    record_file_open = 0U;
+    if (!fn_storage_generate_outputs()) {
+      fn_fatal("Generating capture output files failed");
+      (void)pal_storage_unmount();
+      record_storage_mounted = 0U;
+      return false;
+    }
+    if (pal_storage_unmount() != STAT_OK) {
+      fn_fatal("Unmounting capture storage failed");
+      return false;
+    }
+    record_storage_mounted = 0U;
+    record_export_complete = 1U;
+    uedp_itnlog_log(pal_sys_get_tick(), ITNLOG_LEVEL_INFO, ITNLOG_TAG_PAL,
+                    "[STORE] BIN/WAV/CSV/FFT/MFCC output files saved.");
+  }
+  return true;
+}
+
+sta bool fn_storage_work_pending(void) {
+  ui32 available = (record_ring_head - record_ring_tail) & (RECORD_RING_SAMPLES - 1U);
+  return record_start_pending != 0U ||
+         (record_file_open != 0U &&
+          (available >= STORAGE_WRITE_SAMPLES || record_capture_stopped != 0U));
+}
+
+sta void fn_storage_abort(void) {
+  if (record_file_open != 0U) {
+    (void)pal_storage_close(&record_bin_file);
+    record_file_open = 0U;
+  }
+  if (record_storage_mounted != 0U) {
+    (void)pal_storage_unmount();
+    record_storage_mounted = 0U;
+  }
+}
+
+sta void fn_storage_ocesvc_handler(ocesvc_t* service) {
+  if (gdp_acq_error != 0U) {
+    fn_storage_abort();
+    record_start_pending = 0U;
+    return;
+  }
+  if (record_start_pending != 0U) {
+    record_start_pending = 0U;
+    if (!fn_storage_begin_recording()) {
+      fn_fatal("Mount/open capture BIN via storage OCE failed");
+      return;
+    }
+    uedp_msg_t* ready_msg = uedp_msg_alloc(TASK_NORM_ACQ, SIG_STORAGE_READY, 0U);
+    if (ready_msg == NULL || uedp_task_norm_post_msg(TASK_NORM_ACQ, ready_msg) != STAT_OK) {
+      if (ready_msg != NULL) uedp_msg_free(ready_msg);
+      fn_fatal("Posting storage-ready signal failed");
+    }
+    return;
+  }
+  (void)fn_storage_pump_recording();
+  if (gdp_acq_error != 0U) {
+    fn_storage_abort();
+    return;
+  }
+  if (gdp_acq_error == 0U && fn_storage_work_pending()) {
+    (void)ocesvc_set_ready(service);
+  }
+}
+
+sta void fn_itnlog_ocesvc_handler(ocesvc_t* service) {
+  (void)service;
+  uedp_itnlog_dump();
+}
+
+sta bool fn_generate_wav_file(void) {
+  pal_storage_file_t input = NULL;
+  pal_storage_file_t output = NULL;
+  APP_DMA_BUFFER sta ui8 copy_buffer[4096];
+  APP_DMA_BUFFER sta ui8 header[44];
+  size_t bytes_read = 0U;
+  ui32 data_bytes = gdp_sample_count * (ui32)sizeof(i16);
+  bool ok = false;
+
+  memset(header, 0, sizeof(header));
+  memcpy(&header[0], "RIFF", 4U);
+  fn_write_le32(&header[4], 36U + data_bytes);
+  memcpy(&header[8], "WAVEfmt ", 8U);
+  fn_write_le32(&header[16], 16U);
+  fn_write_le16(&header[20], 1U);
+  fn_write_le16(&header[22], 1U);
+  fn_write_le32(&header[24], I2S_SAMPLE_RATE);
+  fn_write_le32(&header[28], I2S_SAMPLE_RATE * 2U);
+  fn_write_le16(&header[32], 2U);
+  fn_write_le16(&header[34], 16U);
+  memcpy(&header[36], "data", 4U);
+  fn_write_le32(&header[40], data_bytes);
+
+  if (pal_storage_open(RECORD_BIN_NAME, PAL_STORAGE_READ, &input) != STAT_OK ||
+      pal_storage_open(RECORD_WAV_NAME,
+                       PAL_STORAGE_WRITE | PAL_STORAGE_CREATE | PAL_STORAGE_TRUNCATE,
+                       &output) != STAT_OK ||
+      !fn_storage_write_exact(output, header, sizeof(header))) goto cleanup;
+
+  for (;;) {
+    if (pal_storage_read(input, copy_buffer, sizeof(copy_buffer), &bytes_read) != STAT_OK) goto cleanup;
+    if (bytes_read == 0U) break;
+    if (!fn_storage_write_exact(output, copy_buffer, bytes_read)) goto cleanup;
+  }
+  ok = true;
+
+cleanup:
+  if (input != NULL && pal_storage_close(&input) != STAT_OK) ok = false;
+  if (output != NULL && pal_storage_close(&output) != STAT_OK) ok = false;
+  return ok;
+}
+
+sta bool fn_generate_sample_csv(void) {
+  pal_storage_file_t input = NULL;
+  pal_storage_file_t output = NULL;
+  APP_DMA_BUFFER sta ui8 pcm_bytes[1024];
+  APP_DMA_BUFFER sta char csv_buffer[4096];
+  static const char header[] = "sample_index,sample_16bit\r\n";
+  ui32 sample_index = 0U;
+  bool ok = false;
+
+  if (pal_storage_open(RECORD_BIN_NAME, PAL_STORAGE_READ, &input) != STAT_OK ||
+      pal_storage_open(RECORD_CSV_NAME,
+                       PAL_STORAGE_WRITE | PAL_STORAGE_CREATE | PAL_STORAGE_TRUNCATE,
+                       &output) != STAT_OK ||
+      !fn_storage_write_exact(output, header, sizeof(header) - 1U)) goto cleanup;
+
+  for (;;) {
+    size_t bytes_read = 0U;
+    if (pal_storage_read(input, pcm_bytes, sizeof(pcm_bytes), &bytes_read) != STAT_OK) goto cleanup;
+    if (bytes_read == 0U) break;
+    if ((bytes_read % 2U) != 0U) goto cleanup;
+    size_t pos = 0U;
+    for (size_t i = 0U; i < bytes_read; i += 2U) {
+      ui16 raw = (ui16)pcm_bytes[i] | ((ui16)pcm_bytes[i + 1U] << 8);
+      i32 sample = (raw & 0x8000U) ? (i32)raw - 65536 : (i32)raw;
+      int count = snprintf(&csv_buffer[pos], sizeof(csv_buffer) - pos,
+                           "%lu,%ld\r\n", (unsigned long)sample_index++, (long)sample);
+      if (count < 0 || (size_t)count >= sizeof(csv_buffer) - pos) goto cleanup;
+      pos += (size_t)count;
+      if (sizeof(csv_buffer) - pos < 32U) {
+        if (!fn_storage_write_exact(output, csv_buffer, pos)) goto cleanup;
+        pos = 0U;
+      }
+    }
+    if (pos > 0U && !fn_storage_write_exact(output, csv_buffer, pos)) goto cleanup;
+  }
+  ok = (sample_index == gdp_sample_count);
+
+cleanup:
+  if (input != NULL && pal_storage_close(&input) != STAT_OK) ok = false;
+  if (output != NULL && pal_storage_close(&output) != STAT_OK) ok = false;
+  return ok;
+}
+
+sta bool fn_generate_fft_csv(void) {
+  pal_storage_file_t input = NULL;
+  pal_storage_file_t output = NULL;
+  APP_DMA_BUFFER sta ui8 pcm_bytes[FFT_SIZE * 2U];
+  APP_DMA_BUFFER sta char csv_buffer[4096];
+  sta i16 pcm[FFT_SIZE];
+  sta float window[FFT_SIZE];
+  sta float fft_input[FFT_SIZE];
+  sta kiss_fft_cpx fft_output[FFT_BINS];
+  static const char header[] = "bin,freq_hz,avg_mag,loudest_mag,avg_dbfs\r\n";
+  ui32 frame_count = 0U;
+  float max_rms = -1.0f;
+  bool ok = false;
+  const float two_pi = 6.28318530718f;
+
+  if (fft_cfg == NULL) goto cleanup;
+  memset(gda_avg_mag, 0, sizeof(gda_avg_mag));
+  memset(fft_export_loudest, 0, sizeof(fft_export_loudest));
+  for (ui32 i = 0U; i < FFT_SIZE; ++i) {
+    window[i] = 0.5f * (1.0f - cosf(two_pi * (float)i / (float)(FFT_SIZE - 1U)));
+  }
+  if (pal_storage_open(RECORD_BIN_NAME, PAL_STORAGE_READ, &input) != STAT_OK ||
+      pal_storage_open(RECORD_FFT_CSV_NAME,
+                       PAL_STORAGE_WRITE | PAL_STORAGE_CREATE | PAL_STORAGE_TRUNCATE,
+                       &output) != STAT_OK ||
+      !fn_storage_write_exact(output, header, sizeof(header) - 1U)) goto cleanup;
+
+  for (;;) {
+    size_t bytes_read = 0U;
+    if (pal_storage_read(input, pcm_bytes, sizeof(pcm_bytes), &bytes_read) != STAT_OK) goto cleanup;
+    if (bytes_read < sizeof(pcm_bytes)) break;
+    float sum_squared = 0.0f;
+    for (ui32 i = 0U; i < FFT_SIZE; ++i) {
+      ui16 raw = (ui16)pcm_bytes[2U * i] | ((ui16)pcm_bytes[2U * i + 1U] << 8);
+      i32 sample = (raw & 0x8000U) ? (i32)raw - 65536 : (i32)raw;
+      pcm[i] = (i16)sample;
+      sum_squared += (float)sample * (float)sample;
+      fft_input[i] = (float)sample * window[i];
+    }
+    kiss_fftr(fft_cfg, fft_input, fft_output);
+    float rms = sqrtf(sum_squared / (float)FFT_SIZE);
+    bool is_loudest = rms > max_rms;
+    if (is_loudest) max_rms = rms;
+    for (ui32 bin = 0U; bin < FFT_BINS; ++bin) {
+      float real = fft_output[bin].r;
+      float imag = fft_output[bin].i;
+      float magnitude = sqrtf(real * real + imag * imag);
+      float scale = (bin == 0U || bin == FFT_BINS - 1U)
+          ? 2.0f / (float)FFT_SIZE : 4.0f / (float)FFT_SIZE;
+      float amplitude = magnitude * scale;
+      gda_avg_mag[bin] += amplitude;
+      if (is_loudest) fft_export_loudest[bin] = amplitude;
+    }
+    frame_count++;
+  }
+  if (frame_count > 0U) {
+    for (ui32 bin = 0U; bin < FFT_BINS; ++bin) gda_avg_mag[bin] /= (float)frame_count;
+  }
+
+  size_t pos = 0U;
+  char average[24], loudest[24], dbfs_text[24];
+  for (ui32 bin = 0U; bin < FFT_BINS; ++bin) {
+    ui32 frequency_x100 = (bin * I2S_SAMPLE_RATE * 100U) / FFT_SIZE;
+    float dbfs = 20.0f * log10f((gda_avg_mag[bin] / 32768.0f) + 1.0e-7f);
+    if (!fn_format_fixed2(average, sizeof(average), gda_avg_mag[bin]) ||
+        !fn_format_fixed2(loudest, sizeof(loudest), fft_export_loudest[bin]) ||
+        !fn_format_fixed2(dbfs_text, sizeof(dbfs_text), dbfs)) goto cleanup;
+    int count = snprintf(&csv_buffer[pos], sizeof(csv_buffer) - pos,
+                         "%lu,%lu.%02lu,%s,%s,%s\r\n", (unsigned long)bin,
+                         (unsigned long)(frequency_x100 / 100U),
+                         (unsigned long)(frequency_x100 % 100U),
+                         average, loudest, dbfs_text);
+    if (count < 0 || (size_t)count >= sizeof(csv_buffer) - pos) goto cleanup;
+    pos += (size_t)count;
+    if (sizeof(csv_buffer) - pos < 128U) {
+      if (!fn_storage_write_exact(output, csv_buffer, pos)) goto cleanup;
+      pos = 0U;
+    }
+  }
+  if (pos > 0U && !fn_storage_write_exact(output, csv_buffer, pos)) goto cleanup;
+  ok = true;
+
+cleanup:
+  if (input != NULL && pal_storage_close(&input) != STAT_OK) ok = false;
+  if (output != NULL && pal_storage_close(&output) != STAT_OK) ok = false;
+  return ok;
+}
+
+sta bool fn_generate_mfcc_txt(void) {
+  pal_storage_file_t input = NULL;
+  pal_storage_file_t output = NULL;
+  APP_DMA_BUFFER sta ui8 pcm_bytes[512U * sizeof(i16)];
+  APP_DMA_BUFFER sta char text_buffer[2048];
+  sta float frame[FFT_SIZE];
+  sta float coefficients[40];
+  static const char header[] =
+      "# MFCC output (fs=32000Hz, n_fft=1024, hop=512, n_mels=40, n_mfcc=13)\r\n"
+      "# frame_idx, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12\r\n";
+  bool ok = false;
+  ui32 frame_index = 0U;
+  size_t bytes_read = 0U;
+
+  if (mfcc_init(&mfcc_ctx, &mfcc_cfg, mfcc_ws, sizeof(mfcc_ws)) != MFCC_OK ||
+      pal_storage_open(RECORD_BIN_NAME, PAL_STORAGE_READ, &input) != STAT_OK ||
+      pal_storage_open(RECORD_MFCC_TXT_NAME,
+                       PAL_STORAGE_WRITE | PAL_STORAGE_CREATE | PAL_STORAGE_TRUNCATE,
+                       &output) != STAT_OK ||
+      !fn_storage_write_exact(output, header, sizeof(header) - 1U)) goto cleanup;
+
+  for (ui32 half = 0U; half < 2U; ++half) {
+    if (pal_storage_read(input, pcm_bytes, sizeof(pcm_bytes), &bytes_read) != STAT_OK ||
+        bytes_read != sizeof(pcm_bytes)) goto cleanup;
+    for (ui32 i = 0U; i < 512U; ++i) {
+      ui16 raw = (ui16)pcm_bytes[2U * i] | ((ui16)pcm_bytes[2U * i + 1U] << 8);
+      i32 sample = (raw & 0x8000U) ? (i32)raw - 65536 : (i32)raw;
+      frame[half * 512U + i] = (float)sample;
+    }
+  }
+
+  size_t text_pos = 0U;
+  for (;;) {
+    if (mfcc_compute_frame(&mfcc_ctx, frame, coefficients) != MFCC_OK) goto cleanup;
+    int count = snprintf(&text_buffer[text_pos], sizeof(text_buffer) - text_pos,
+                         "%lu", (unsigned long)frame_index);
+    if (count < 0 || (size_t)count >= sizeof(text_buffer) - text_pos) goto cleanup;
+    text_pos += (size_t)count;
+    for (ui32 coefficient = 0U; coefficient < mfcc_cfg.n_mfcc; ++coefficient) {
+      char value[24];
+      if (!fn_format_fixed2(value, sizeof(value), coefficients[coefficient])) goto cleanup;
+      count = snprintf(&text_buffer[text_pos], sizeof(text_buffer) - text_pos, ",%s", value);
+      if (count < 0 || (size_t)count >= sizeof(text_buffer) - text_pos) goto cleanup;
+      text_pos += (size_t)count;
+    }
+    count = snprintf(&text_buffer[text_pos], sizeof(text_buffer) - text_pos, "\r\n");
+    if (count < 0 || (size_t)count >= sizeof(text_buffer) - text_pos) goto cleanup;
+    text_pos += (size_t)count;
+    frame_index++;
+    if (sizeof(text_buffer) - text_pos < 256U) {
+      if (!fn_storage_write_exact(output, text_buffer, text_pos)) goto cleanup;
+      text_pos = 0U;
+    }
+
+    memmove(frame, &frame[512], 512U * sizeof(float));
+    if (pal_storage_read(input, pcm_bytes, sizeof(pcm_bytes), &bytes_read) != STAT_OK) goto cleanup;
+    if (bytes_read != sizeof(pcm_bytes)) break;
+    for (ui32 i = 0U; i < 512U; ++i) {
+      ui16 raw = (ui16)pcm_bytes[2U * i] | ((ui16)pcm_bytes[2U * i + 1U] << 8);
+      i32 sample = (raw & 0x8000U) ? (i32)raw - 65536 : (i32)raw;
+      frame[512U + i] = (float)sample;
+    }
+  }
+  if (text_pos > 0U && !fn_storage_write_exact(output, text_buffer, text_pos)) goto cleanup;
+  ok = frame_index > 0U;
+
+cleanup:
+  if (input != NULL && pal_storage_close(&input) != STAT_OK) ok = false;
+  if (output != NULL && pal_storage_close(&output) != STAT_OK) ok = false;
+  return ok;
+}
+
+sta bool fn_storage_generate_outputs(void) {
+  uedp_itnlog_log(pal_sys_get_tick(), ITNLOG_LEVEL_INFO, ITNLOG_TAG_PAL,
+                  "[STORE] Generating WAV and raw CSV.");
+  if (!fn_generate_wav_file() || !fn_generate_sample_csv()) return false;
+  uedp_itnlog_log(pal_sys_get_tick(), ITNLOG_LEVEL_INFO, ITNLOG_TAG_PAL,
+                  "[STORE] Generating FFT CSV and MFCC TXT.");
+  return fn_generate_fft_csv() && fn_generate_mfcc_txt();
+}
+
 //ANCHOR - Biến debug số lượng các tác vụ đã được khởi tạo
 ui32 system_action_count = 0x0u;
 
@@ -186,10 +636,8 @@ uedp_msg_t* tnorm_spv_msgq[UEDP_TASK_MSG_QUEUE_SIZE];
 sta vol ui32 gdp_ring_head = 0;
 sta vol ui32 gdp_ring_tail = 0;
 sta vol ui8 gdp_ring_overflow = 0;
-sta vol ui32 gdp_sample_count = 0;
 sta vol ui8 gdp_warmup_left = 0;
 sta vol i32 gdp_max_sample_value = 0;
-sta vol ui8 gdp_acq_error = 0;
 sta i32 gdp_holdback_value = 0;
 sta i64 gdp_filter_q8_value = 0;
 
@@ -217,8 +665,6 @@ void tnorm_usr_nhler(uedp_msg_t* msg) {
       ITNLOG_TAG_TSK, "[USR] Session started.\n"
     );
 
-    (void)uedp_timer_set(TASK_NORM_ACQ, SIG_TIMER_TRIGGER,
-               fn_platform_capture_timeout_ms(), UEDP_TIMER_ONE_SHOT);
     // NOTE - send message to TASK_NORM_ACQ to start acquisition
     uedp_msg_t* acq_msg = uedp_msg_alloc(TASK_NORM_ACQ, SIG_USR_START, 0u);
     if (acq_msg)
@@ -275,15 +721,27 @@ void fsm_tnorm_acq_state_trigger_onst(uedp_msg_t* msg) {
     gdp_filter_q8_value = 0;
     gdp_holdback_value = 0;
     gdp_max_sample_value = 0;
+    gdp_sample_count = 0U;
     callback_prev_raw16 = 0;
     audio_queue_head = 0U;
     audio_queue_tail = 0U;
+    record_ring_head = 0U;
+    record_ring_tail = 0U;
+    record_capture_stopped = 0U;
+    record_export_complete = 0U;
+    record_start_pending = 1U;
     gdp_acq_error = 0U;
+  }
+  if (msg->sig == SIG_STORAGE_READY) {
     if (fn_platform_i2s_start(i2s_buffer, I2S_DMA_SAMPLES) != STAT_OK) {
       fn_fatal("I2S RX start failed");
       return;
     }
-
+    if (uedp_timer_set(TASK_NORM_ACQ, SIG_TIMER_TRIGGER,
+                       fn_platform_capture_timeout_ms(), UEDP_TIMER_ONE_SHOT) != STAT_OK) {
+      fn_fatal("Acquisition timer setup failed");
+      return;
+    }
     uedp_fsm_go_next(&fsm_tnorm_acq, fsm_tnorm_acq_state_warmup_onst);
   }
 }
@@ -369,6 +827,7 @@ void fsm_tnorm_acq_state_streaming_onst(uedp_msg_t* msg) {
     memmove(&dsp_buffer[0], &dsp_buffer[512], 512 * sizeof(i16));
 
     ui32 out_index = 512;
+    ui32 block_peak = 0U;
 
     for (ui32 i = 0U; i < I2S_AUDIO_BLOCK_SAMPLES; ++i) {
       i32 raw16 = audio_block[i];
@@ -383,13 +842,25 @@ void fsm_tnorm_acq_state_streaming_onst(uedp_msg_t* msg) {
       // NOTE - Store the clean16 value into dsp_buffer
       dsp_buffer[out_index++] = (i16)clean16;
 
-      // NOTE - max peak detection
+      if (gdp_sample_count < RECORDING_SAMPLES) {
+        ui32 next_head = (record_ring_head + 1U) & (RECORD_RING_SAMPLES - 1U);
+        if (next_head == record_ring_tail) {
+          fn_fatal("Capture storage ring overflow");
+          return;
+        }
+        record_ring[record_ring_head] = (i16)clean16;
+        APP_MEMORY_BARRIER();
+        record_ring_head = next_head;
+        gdp_sample_count++;
+      }
+
+      // Peak is accumulated for the recording and separately measured per block.
       i32 mag = (clean16 < 0) ? -clean16 : clean16;
-      if (mag > gdp_max_sample_value)
-        gdp_max_sample_value = mag;
+      if (mag > block_peak) block_peak = (ui32)mag;
+      if (mag > gdp_capture_peak) gdp_capture_peak = mag;
     }
     fn_i2s_release_pending_block();
-    gdp_capture_peak = gdp_max_sample_value;
+    gdp_max_sample_value = (i32)block_peak;
 
     uedp_msg_t* dsp_msg = uedp_msg_alloc(TASK_NORM_DSP, SIG_FRAME_READY, sizeof(void*));
     if (dsp_msg) {
@@ -397,7 +868,7 @@ void fsm_tnorm_acq_state_streaming_onst(uedp_msg_t* msg) {
       uedp_task_norm_post_msg(TASK_NORM_DSP, dsp_msg);
     }
 
-    if (gdp_max_sample_value > 28000) { // NOTE - Threshold for anomaly detection
+    if (block_peak > 28000U) { // NOTE - Threshold for anomaly detection
       uedp_itnlog_log(
         pal_sys_get_tick(), ITNLOG_LEVEL_WARN,
         ITNLOG_TAG_FSM, "[ACQ] Anomaly detected!"
@@ -406,12 +877,11 @@ void fsm_tnorm_acq_state_streaming_onst(uedp_msg_t* msg) {
       // NOTE - Send anomaly detected signal to TASK_NORM_SPV for further action
       uedp_msg_t* spv_msg = uedp_msg_alloc(TASK_NORM_SPV, SIG_THRESHHOLD_TRIGGER, sizeof(ui32));
       if (spv_msg) {
-        uedp_msg_set_data_val(spv_msg, (ui32)gdp_max_sample_value, ui32);
+        uedp_msg_set_data_val(spv_msg, block_peak, ui32);
         uedp_task_norm_post_msg(TASK_NORM_SPV, spv_msg);
       }
-
-      gdp_max_sample_value = 0; // Reset max sample value after sending the signal
     }
+    gdp_max_sample_value = 0; // Reset per-block peak even when below threshold.
 
   }
   if (msg->sig == SIG_TIMER_TRIGGER) {
@@ -424,6 +894,7 @@ void fsm_tnorm_acq_state_streaming_onst(uedp_msg_t* msg) {
       fn_fatal("I2S RX stop failed");
       return;
     }
+    record_capture_stopped = 1U;
 
     uedp_fsm_go_next(&fsm_tnorm_acq, fsm_tnorm_acq_state_idle_onst);
   }
@@ -727,6 +1198,9 @@ void tsm_spv_state_warning_exit(uedp_msg_t* msg) {
 }
 
 void logic_init(void) {
+  ocesvc_ctrl_init();
+  ocesvc_register(&storage_ocesvc);
+  ocesvc_register(&itnlog_ocesvc);
   uedp_task_norm_create(app_task_table);
   for (ui8 task_index = 0U; app_task_table[task_index].id != UEDP_TASK_NORM_EOT_ID; ++task_index) {
     app_task_table[task_index].cur_pri = app_task_table[task_index].base_pri;
@@ -762,14 +1236,29 @@ int app_main(void) {
   while (1) {
     if (gdp_acq_error != 0U) {
       (void)fn_platform_i2s_stop();
+      if (record_storage_mounted != 0U || record_file_open != 0U) {
+        (void)ocesvc_set_ready(&storage_ocesvc);
+        while (record_storage_mounted != 0U || record_file_open != 0U) {
+          ocesvc_scheduler();
+        }
+      }
       UEDP_PANIC(app_fatal_reason);
       while (1) {
       }
     }
     RETR_STAT scheduler_status = uedp_task_scheduler();
-    uedp_itnlog_dump();
+    if (scheduler_status == STAT_NRDY) {
+      if (uedp_itnlog_get_log_count() > 0U) {
+        (void)ocesvc_set_ready(&itnlog_ocesvc);
+      }
+      if (fn_storage_work_pending()) {
+        (void)ocesvc_set_ready(&storage_ocesvc);
+      }
+      ocesvc_scheduler();
+    }
 #if APP_PLATFORM_SIMULATION
-    if (specific_simulation_complete() && scheduler_status == STAT_NRDY) {
+    if (specific_simulation_complete() && record_export_complete != 0U &&
+        uedp_itnlog_get_log_count() == 0U && scheduler_status == STAT_NRDY) {
       specific_mock_stats_t stats = {0};
       specific_get_mock_stats(&stats);
       bool passed = (stats.dma_half_callbacks >= 27U) &&
