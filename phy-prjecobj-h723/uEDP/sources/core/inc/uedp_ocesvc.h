@@ -69,6 +69,10 @@
    */
   void ocesvc_unregister(ocesvc_t* svc);
 
+  /** Re-queue a registered service for one future OCE run. Safe from its own
+   * handler; the scheduler preserves READY if a handler re-arms itself. */
+  RETR_STAT ocesvc_set_ready(ocesvc_t* svc);
+
   /** ANCHOR - Hàm thực thi dịch vụ OCE theo cơ chế FCFS
    */
   void ocesvc_scheduler();
