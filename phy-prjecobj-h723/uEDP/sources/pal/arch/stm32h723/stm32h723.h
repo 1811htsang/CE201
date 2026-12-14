@@ -67,16 +67,17 @@
 
   void stm32h723_systick_tick(void);
 
-  /** ANCHOR - OCTOSPI1 API
-   * @attention hospi phải là handle đã được HAL_OSPI_Init() và HAL_OSPIM_Config() bởi CubeIDE (MX_OCTOSPI1_Init)
-   * @attention cmd.NbData được gán tự động theo size; các trường còn lại do người gọi cấu hình
+  /** ANCHOR - SDMMC1 API (SD card, polling)
+   * @attention hsd phải là handle đã được HAL_SD_Init() bởi CubeIDE (MX_SDMMC1_SD_Init)
+   * @attention buf phải nằm trong RAM DMA-accessible (RAM_D1/D2/D3), không dùng DTCMRAM
+   * @attention timeout_ms là timeout polling của HAL_SD_ReadBlocks/WriteBlocks
    */
-  void stm32h723_ospi_bind(OSPI_HandleTypeDef* hospi);
+  void stm32h723_sd_bind(SD_HandleTypeDef* hsd);
 
-  RETR_STAT stm32h723_ospi_command(OSPI_RegularCmdTypeDef* cmd, ui32 timeout);
+  RETR_STAT stm32h723_sd_read_blocks(uint8_t* buf, ui32 block_addr, ui32 num_blocks, ui32 timeout_ms);
 
-  RETR_STAT stm32h723_ospi_transmit(OSPI_RegularCmdTypeDef* cmd, ui8* data, ui32 size, ui32 timeout);
+  RETR_STAT stm32h723_sd_write_blocks(const uint8_t* buf, ui32 block_addr, ui32 num_blocks, ui32 timeout_ms);
 
-  RETR_STAT stm32h723_ospi_receive(OSPI_RegularCmdTypeDef* cmd, ui8* data, ui32 size, ui32 timeout);
+  RETR_STAT stm32h723_sd_get_card_state(void);
 
 #endif // __STM32H723_H__

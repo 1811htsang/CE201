@@ -32,6 +32,7 @@ extern void uedp_timer_tick(void);
 
 extern UART_HandleTypeDef hlpuart1;
 extern I2S_HandleTypeDef hi2s1;
+extern SD_HandleTypeDef hsd1;
 
 static void stm32h723_log_output(uedp_itnlog_entry_t* entry);
 
@@ -61,6 +62,7 @@ void pal_core_init(void) {
   stm32h723_config_exti_swisr();
   stm32h723_uart_bind(&hlpuart1);
   stm32h723_i2s_bind(&hi2s1);
+  stm32h723_sd_bind(&hsd1);
 }
 
 //NOTE - not an optimal solution, but currently usable
@@ -275,7 +277,7 @@ sta UART_HandleTypeDef* i_hlpuart1 = NULL;
 sta I2C_HandleTypeDef i_hi2c1;
 
 sta I2S_HandleTypeDef* i_hi2s1 = NULL;
-sta OSPI_HandleTypeDef* i_hospi1 = NULL;
+sta SD_HandleTypeDef* i_hsd1 = NULL;
 sta stm32h723_i2s_rx_cb_t i2s_rx_cb = NULL;
 
 sta DMA_HandleTypeDef i_hdma_spi1_tx;
@@ -366,30 +368,25 @@ void HAL_I2S_ErrorCallback(I2S_HandleTypeDef* hi2s) {
   i2s_rx_cb(STM32H723_I2S_RX_ERROR);
 }
 
-void stm32h723_ospi_bind(OSPI_HandleTypeDef* hospi) {
-  i_hospi1 = hospi;
+void stm32h723_sd_bind(SD_HandleTypeDef* hsd) {
+  i_hsd1 = hsd;
 }
 
-RETR_STAT stm32h723_ospi_command(OSPI_RegularCmdTypeDef* cmd, ui32 timeout) {
-  if (i_hospi1 == NULL || cmd == NULL) return STAT_ERROR;
-  if (HAL_OSPI_Command(i_hospi1, cmd, timeout) != HAL_OK) return STAT_ERROR;
-  return STAT_OK;
+RETR_STAT stm32h723_sd_read_blocks(uint8_t* buf, ui32 block_addr, ui32 num_blocks, ui32 timeout_ms) {
+  if (i_hsd1 == NULL || buf == NULL || num_blocks == 0u) return STAT_ERROR;
+  return (HAL_SD_ReadBlocks(i_hsd1, buf, block_addr, num_blocks, timeout_ms) == HAL_OK)
+      ? STAT_OK : STAT_ERROR;
 }
 
-RETR_STAT stm32h723_ospi_transmit(OSPI_RegularCmdTypeDef* cmd, ui8* data, ui32 size, ui32 timeout) {
-  if (i_hospi1 == NULL || cmd == NULL || data == NULL || size == 0) return STAT_ERROR;
-  cmd->NbData = size;
-  if (HAL_OSPI_Command(i_hospi1, cmd, timeout) != HAL_OK) return STAT_ERROR;
-  if (HAL_OSPI_Transmit(i_hospi1, data, timeout) != HAL_OK) return STAT_ERROR;
-  return STAT_OK;
+RETR_STAT stm32h723_sd_write_blocks(const uint8_t* buf, ui32 block_addr, ui32 num_blocks, ui32 timeout_ms) {
+  if (i_hsd1 == NULL || buf == NULL || num_blocks == 0u) return STAT_ERROR;
+  return (HAL_SD_WriteBlocks(i_hsd1, (uint8_t*)buf, block_addr, num_blocks, timeout_ms) == HAL_OK)
+      ? STAT_OK : STAT_ERROR;
 }
 
-RETR_STAT stm32h723_ospi_receive(OSPI_RegularCmdTypeDef* cmd, ui8* data, ui32 size, ui32 timeout) {
-  if (i_hospi1 == NULL || cmd == NULL || data == NULL || size == 0) return STAT_ERROR;
-  cmd->NbData = size;
-  if (HAL_OSPI_Command(i_hospi1, cmd, timeout) != HAL_OK) return STAT_ERROR;
-  if (HAL_OSPI_Receive(i_hospi1, data, timeout) != HAL_OK) return STAT_ERROR;
-  return STAT_OK;
+RETR_STAT stm32h723_sd_get_card_state(void) {
+  if (i_hsd1 == NULL) return STAT_ERROR;
+  return (HAL_SD_GetCardState(i_hsd1) == HAL_SD_CARD_TRANSFER) ? STAT_OK : STAT_BUSY;
 }
 
 //DEPRECATED - Old TASK - cmake build to remove errors on C/C++ Intellisense
